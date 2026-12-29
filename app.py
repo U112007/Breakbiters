@@ -19,7 +19,7 @@ TERMS = """1. Order only for yourself with your own college email.
 5. Fake logins or misuse can get your account blocked.
 6. We store your email and orders only to run this service."""
 
-st.set_page_config(page_title="Nescafe pre-order", page_icon="☕", layout="centered")
+st.set_page_config(page_title="Breakbiters", page_icon=":material/local_cafe:", layout="centered")
 
 
 def secret(key, default=""):
@@ -65,13 +65,12 @@ def send_mail(to, subject, body):
     msg["From"], msg["To"], msg["Subject"] = secret("SMTP_USER"), to, subject
     msg.set_content(body)
     try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as s:
-            s.starttls(context=ssl.create_default_context())
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15, context=ssl.create_default_context()) as s:
             s.login(secret("SMTP_USER"), secret("SMTP_PASSWORD").replace(" ", ""))
             s.send_message(msg)
         return True
     except (smtplib.SMTPException, OSError) as e:
-        print("EMAIL ERROR:", e)
+        print("EMAIL ERROR:", type(e).__name__, e)
         return False
 
 
@@ -93,7 +92,8 @@ def send_code(email):
     elif secret("DEMO", False):
         st.info(f"Demo mode. Your code is {code}")
     else:
-        st.error("Could not send email. Contact the admin.")
+        run("UPDATE users SET sent=0 WHERE email=?", (email,))
+        st.error("We couldn't send the email. Try again, or switch to another network.")
 
 
 def check_code(email, code):
@@ -118,16 +118,19 @@ def check_code(email, code):
 
 
 def login():
-    email = st.text_input("College email", placeholder="name" + DOMAIN).strip().lower()
-    if st.button("Send code", use_container_width=True):
+    with st.form("email_form"):
+        email = st.text_input("College email", placeholder="name" + DOMAIN).strip().lower()
+        ask = st.form_submit_button("Send code", type="primary", width="stretch")
+    if ask:
         if email in [a.strip().lower() for a in secret("ADMIN_EMAIL").split(",") if a.strip()] or (email.endswith(DOMAIN) and email.count("@") == 1 and len(email) > len(DOMAIN)):
             send_code(email)
         else:
             st.error(f"Use your {DOMAIN} email.")
     if "pending" in st.session_state:
-        code = st.text_input("6-digit code", max_chars=6, type="password")
-        if st.button("Log in", type="primary", use_container_width=True):
-            check_code(st.session_state.pending, code.strip())
+        with st.form("code_form"):
+            code = st.text_input("6-digit code", max_chars=6, autocomplete="one-time-code")
+            if st.form_submit_button("Log in", type="primary", width="stretch"):
+                check_code(st.session_state.pending, code.strip())
 
 
 def place_order(email, item, qty, mins, free):
@@ -164,9 +167,10 @@ def my_order(email):
     if not rows:
         st.rerun()
     o = rows[0]
-    st.subheader(f"Order #{o['id']}: {o['qty']} × {o['item']}")
+    st.subheader(f"Order #{o['id']}")
+    st.write(f"**{o['qty']} × {o['item']}**")
     st.progress((ACTIVE.index(o["status"]) + 1) / 3, text=o["status"])
-    st.write(f"Pickup about {clock(o['arrive'])}")
+    st.write(f"Pick up around {clock(o['arrive'])}")
     if o["status"] == "Ready":
         st.success("Your order is ready. Collect it now.")
     if o["status"] == "Waiting" and st.button("Cancel order"):
@@ -189,18 +193,20 @@ def student(u):
     if u["tokens"] and extra["earned"] and time.time() - extra["earned"] > TOKEN_DAYS * 86400:
         run("UPDATE users SET tokens=0 WHERE email=?", (u["email"],))
         u = user(u["email"])
-    st.metric("Tokens", u["tokens"], help=f"{FREE_AT} tokens = 1 free coffee")
+    st.progress(min(u["tokens"] / FREE_AT, 1.0), text=f"{u['tokens']} of {FREE_AT} tokens for a free coffee")
     if run("SELECT 1 FROM orders WHERE email=? AND status IN (?,?,?)", (u["email"], *ACTIVE)):
         return my_order(u["email"])
     if u["noshows"] >= 2:
         return st.error("Ordering is paused after 2 missed pickups. Contact the admin.")
-    item = st.selectbox("Item", MENU, format_func=lambda i: f"{i}  ₹{MENU[i][0]}")
+    item = st.radio("Menu", MENU, format_func=lambda i: f"**{i}**, ₹{MENU[i][0]}",
+                    captions=[f"Takes {m} min" for _, m in MENU.values()])
     free = item == "Coffee" and u["tokens"] >= FREE_AT and st.checkbox("Use tokens for a free coffee")
     qty = 1 if free else st.number_input("Quantity", 1, 5, 1)
     place = st.selectbox("Where are you now?", PLACES)
-    mins = st.select_slider("I will reach in (minutes)", [2, 5, 10, 15, 20, 30, 45, 60], value=PLACES[place])
-    st.write(f"Pay at counter: ₹{0 if free else MENU[item][0] * qty}")
-    if st.button("Place order", type="primary", use_container_width=True):
+    mins = st.select_slider("Minutes until you reach", [2, 5, 10, 15, 20, 30, 45, 60], value=PLACES[place])
+    total = 0 if free else MENU[item][0] * qty
+    st.write(f"Pay **₹{total}** at the counter.")
+    if st.button(f"Order {qty} × {item}", type="primary", width="stretch"):
         error = place_order(u["email"], item, qty, mins, free)
         if error:
             st.error(error)
@@ -238,10 +244,10 @@ def queue():
             st.caption(f"{o['email']}, arrives {clock(o['arrive'])}")
             next_status = {"Waiting": "Preparing", "Preparing": "Ready", "Ready": "Collected"}[o["status"]]
             a, b = st.columns(2)
-            if a.button(f"Mark {next_status.lower()}", key=f"n{o['id']}", use_container_width=True):
+            if a.button(f"Mark {next_status.lower()}", key=f"n{o['id']}", width="stretch"):
                 finish(o, next_status)
                 st.rerun()
-            if o["status"] == "Ready" and b.button("No-show", key=f"x{o['id']}", use_container_width=True):
+            if o["status"] == "Ready" and b.button("No-show", key=f"x{o['id']}", width="stretch"):
                 finish(o, "No-show")
                 st.rerun()
 
@@ -256,15 +262,16 @@ def admin():
         if u:
             st.write(f"Blocked: {'yes' if u['banned'] else 'no'}. Missed pickups: {u['noshows']}")
             a, b = st.columns(2)
-            if a.button("Block permanently", use_container_width=True):
+            if a.button("Block permanently", width="stretch"):
                 run("UPDATE users SET banned=1 WHERE email=?", (email,))
                 st.rerun()
-            if b.button("Unlock and reset", use_container_width=True):
+            if b.button("Unlock and reset", width="stretch"):
                 run("UPDATE users SET banned=0, locked_until=0, locks=0, fails=0, noshows=0 WHERE email=?", (email,))
                 st.rerun()
 
 
-st.title("☕ Nescafe pre-order")
+st.title("Breakbiters")
+st.caption("Order from Nescafe before your break, then just collect.")
 email = st.session_state.get("email")
 if not email:
     login()
