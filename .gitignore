@@ -1,0 +1,11 @@
+.streamlit/secrets.toml
+*.db
+__pycache__/
+
+.venv/
+.venv/
+__pycache__/
+.streamlit/secrets.toml
+.env
+*.db
+.DS_Store
