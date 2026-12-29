@@ -5,6 +5,8 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 
+import ui
+
 DOMAIN = "@iiitm.ac.in"
 MENU = {"Coffee": (20, 2), "Cold coffee": (40, 4), "Maggi": (35, 6), "Sandwich": (45, 5)}  # price, minutes
 SLOT_CAP = 20      # items per 5-minute pickup slot
@@ -19,7 +21,7 @@ TERMS = """1. Order only for yourself with your own college email.
 5. Fake logins or misuse can get your account blocked.
 6. We store your email and orders only to run this service."""
 
-st.set_page_config(page_title="Breakbiters", page_icon=":material/local_cafe:", layout="centered")
+st.set_page_config(page_title="BreakBiters", page_icon=":material/local_cafe:", layout="centered")
 
 
 def secret(key, default=""):
@@ -58,20 +60,44 @@ def user(email):
     return rows[0] if rows else None
 
 
+def mail_problem(e):
+    if isinstance(e, smtplib.SMTPAuthenticationError):
+        return "Gmail rejected the login. SMTP_PASSWORD must be a 16-letter app password for SMTP_USER."
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return "This Mac could not verify Gmail's certificate. Run 'Install Certificates.command' in your Python folder."
+    if isinstance(e, (OSError, smtplib.SMTPServerDisconnected)):
+        return "The connection to Gmail was closed or blocked. Try your phone's hotspot."
+    return f"Gmail refused the message ({type(e).__name__})."
+
+
 def send_mail(to, subject, body):
-    if not secret("SMTP_USER"):
+    st.session_state.mail_problem = "SMTP_USER or SMTP_PASSWORD is missing in .streamlit/secrets.toml."
+    sender = secret("SMTP_USER").strip()
+    password = "".join(secret("SMTP_PASSWORD").split())  # also drops the odd spaces copied from Google
+    if not (sender and password):
         return False
     msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = secret("SMTP_USER"), to, subject
+    msg["From"], msg["To"], msg["Subject"] = sender, to, subject
     msg.set_content(body)
-    try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15, context=ssl.create_default_context()) as s:
-            s.login(secret("SMTP_USER"), secret("SMTP_PASSWORD").replace(" ", ""))
-            s.send_message(msg)
-        return True
-    except (smtplib.SMTPException, OSError) as e:
-        print("EMAIL ERROR:", type(e).__name__, e)
-        return False
+    tls = ssl.create_default_context()
+    for port in (465, 587):  # some networks block one of the two
+        try:
+            if port == 465:
+                server = smtplib.SMTP_SSL("smtp.gmail.com", port, timeout=10, context=tls)
+            else:
+                server = smtplib.SMTP("smtp.gmail.com", port, timeout=10)
+            with server:
+                if port == 587:
+                    server.starttls(context=tls)
+                server.login(sender, password)
+                server.send_message(msg)
+            return True
+        except (smtplib.SMTPException, OSError, UnicodeError) as e:
+            print(f"EMAIL ERROR (port {port}):", type(e).__name__, e)
+            st.session_state.mail_problem = mail_problem(e)
+            if isinstance(e, smtplib.SMTPAuthenticationError):
+                break
+    return False
 
 
 def send_code(email):
@@ -93,7 +119,7 @@ def send_code(email):
         st.info(f"Demo mode. Your code is {code}")
     else:
         run("UPDATE users SET sent=0 WHERE email=?", (email,))
-        st.error("We couldn't send the email. Try again, or switch to another network.")
+        st.error(f"We couldn't send the email. {st.session_state.mail_problem}")
 
 
 def check_code(email, code):
@@ -206,11 +232,12 @@ def student(u):
     mins = st.select_slider("Minutes until you reach", [2, 5, 10, 15, 20, 30, 45, 60], value=PLACES[place])
     total = 0 if free else MENU[item][0] * qty
     st.write(f"Pay **₹{total}** at the counter.")
-    if st.button(f"Order {qty} × {item}", type="primary", width="stretch"):
+    if ui.hold_button(f"Hold to order {qty} × {item}"):
         error = place_order(u["email"], item, qty, mins, free)
         if error:
             st.error(error)
         else:
+            st.session_state.done = True
             st.rerun()
 
 
@@ -270,7 +297,13 @@ def admin():
                 st.rerun()
 
 
-st.title("Breakbiters")
+ui.theme_button()
+if st.session_state.pop("loading", False):
+    ui.overlay("Brewing your break")
+if st.session_state.pop("done", False):
+    ui.overlay("Done")
+ui.intro()
+st.title("BreakBiters")
 st.caption("Order from Nescafe before your break, then just collect.")
 email = st.session_state.get("email")
 if not email:
@@ -278,7 +311,9 @@ if not email:
 else:
     u = user(email)
     if st.sidebar.button("Log out") or u["banned"]:
+        light = st.session_state.get("light", False)
         st.session_state.clear()
+        st.session_state.update(light=light, started=True)
         st.rerun()
     st.sidebar.write(email)
     if email in [a.strip().lower() for a in secret("ADMIN_EMAIL").split(",")]:
