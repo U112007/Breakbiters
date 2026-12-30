@@ -1,1 +1,1 @@
-streamlit>=1.51
+flask>=3.0

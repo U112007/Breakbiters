@@ -1,322 +1,456 @@
-import hashlib, hmac, secrets, smtplib, sqlite3, ssl, time
-from datetime import datetime
+import hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, threading, time
 from email.message import EmailMessage
-from zoneinfo import ZoneInfo
+from functools import lru_cache, wraps
+from pathlib import Path
 
-import streamlit as st
+from flask import Flask, g, jsonify, request, send_from_directory, session
+from werkzeug.security import check_password_hash, generate_password_hash
 
-import ui
+ROOT = Path(__file__).parent
+if (ROOT / ".env").exists():
+    for line in (ROOT / ".env").read_text().splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
 
 DOMAIN = "@iiitm.ac.in"
-MENU = {"Coffee": (20, 2), "Cold coffee": (40, 4), "Maggi": (35, 6), "Sandwich": (45, 5)}  # price, minutes
-SLOT_CAP = 20      # items per 5-minute pickup slot
-FREE_AT = 5        # tokens needed for one free coffee
-ACTIVE = ("Waiting", "Preparing", "Ready")
-PLACES = {"Academic block": 2, "Library": 5, "Hostel": 10, "Far or off campus": 20}  # edit for your campus
-TOKEN_DAYS = 30
-TERMS = """1. Order only for yourself with your own college email.
-2. Pay at the counter when you collect.
-3. 2 missed pickups pause your ordering.
-4. Tokens have no cash value and expire 30 days after your last earned token.
-5. Fake logins or misuse can get your account blocked.
-6. We store your email and orders only to run this service."""
+SLOT_CAP, FREE_AT = 20, 5
+ACTIVE = ("Payment check", "Waiting", "Accepted", "Ready")
+DB = os.getenv("DB_PATH", str(ROOT / "breakbiters.db"))
 
-st.set_page_config(page_title="BreakBiters", page_icon=":material/local_cafe:", layout="centered")
+app = Flask(__name__, static_folder="static")
+key = os.getenv("SECRET_KEY", "")
+app.secret_key = key if key and not key.startswith("change") else secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SECURE=os.getenv("HTTPS") == "1", MAX_CONTENT_LENGTH=20_000)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY, pw TEXT, blocked INT DEFAULT 0,
+  tokens INT DEFAULT 0, noshows INT DEFAULT 0, accepted REAL);
+CREATE TABLE IF NOT EXISTS otps(email TEXT PRIMARY KEY, code TEXT, pw TEXT, expires REAL, sent REAL, tries INT);
+CREATE TABLE IF NOT EXISTS locks(k TEXT PRIMARY KEY, fails INT, until REAL);
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, email TEXT, status TEXT, total INT,
+  pay TEXT, ref TEXT, created REAL, eta REAL, free INT);
+CREATE TABLE IF NOT EXISTS items(order_id INT, name TEXT, qty INT, price INT);
+CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, at REAL, kind TEXT, email TEXT, ip TEXT, seen INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS requests(email TEXT PRIMARY KEY, by TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+-- indexes on the columns we search or sort by (primary keys are indexed already)
+CREATE INDEX IF NOT EXISTS i_orders_email ON orders(email, status);
+CREATE INDEX IF NOT EXISTS i_orders_status ON orders(status, eta);
+CREATE INDEX IF NOT EXISTS i_orders_eta ON orders(eta);
+CREATE INDEX IF NOT EXISTS i_items_order ON items(order_id);
+CREATE INDEX IF NOT EXISTS i_events_seen ON events(seen);
+"""
 
 
-def secret(key, default=""):
-    try:
-        return st.secrets.get(key, default)
-    except FileNotFoundError:
-        return default
-
-
-def run(sql, args=()):
-    con = sqlite3.connect("nescafe.db", timeout=10)
+def connect():
+    con = sqlite3.connect(DB, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
-    try:
-        with con:
-            return con.execute(sql, args).fetchall()
-    finally:
-        con.close()
+    return con
 
 
-run("""CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY, code TEXT, expires REAL DEFAULT 0,
-    sent REAL DEFAULT 0, fails INT DEFAULT 0, locks INT DEFAULT 0, locked_until REAL DEFAULT 0,
-    tokens INT DEFAULT 0, noshows INT DEFAULT 0, banned INT DEFAULT 0)""")
-run("""CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, email TEXT, item TEXT, qty INT,
-    prep INT, arrive REAL, created REAL, status TEXT, free INT)""")
+with connect() as c:
+    c.executescript(SCHEMA)
 
 
-run("CREATE TABLE IF NOT EXISTS extra(email TEXT PRIMARY KEY, accepted REAL DEFAULT 0, earned REAL DEFAULT 0)")
+def db():
+    if "db" not in g:
+        g.db = connect()
+    return g.db
 
 
-def clock(t):
-    return datetime.fromtimestamp(t, ZoneInfo("Asia/Kolkata")).strftime("%I:%M %p")
+@app.teardown_appcontext
+def close(_):
+    if "db" in g:
+        g.db.close()
 
 
-def user(email):
-    rows = run("SELECT * FROM users WHERE email=?", (email,))
-    return rows[0] if rows else None
+def q(sql, *args):
+    return db().execute(sql, args).fetchall()
 
 
-def mail_problem(e):
-    if isinstance(e, smtplib.SMTPAuthenticationError):
-        return "Gmail rejected the login. SMTP_PASSWORD must be a 16-letter app password for SMTP_USER."
-    if isinstance(e, ssl.SSLCertVerificationError):
-        return "This Mac could not verify Gmail's certificate. Run 'Install Certificates.command' in your Python folder."
-    if isinstance(e, (OSError, smtplib.SMTPServerDisconnected)):
-        return "The connection to Gmail was closed or blocked. Try your phone's hotspot."
-    return f"Gmail refused the message ({type(e).__name__})."
+def one(sql, *args):
+    return db().execute(sql, args).fetchone()
 
 
-def send_mail(to, subject, body):
-    st.session_state.mail_problem = "SMTP_USER or SMTP_PASSWORD is missing in .streamlit/secrets.toml."
-    sender = secret("SMTP_USER").strip()
-    password = "".join(secret("SMTP_PASSWORD").split())  # also drops the odd spaces copied from Google
-    if not (sender and password):
-        return False
-    msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = sender, to, subject
-    msg.set_content(body)
-    tls = ssl.create_default_context()
-    for port in (465, 587):  # some networks block one of the two
+def fail(msg, code=400):
+    return jsonify(error=msg), code
+
+
+def emails(name):
+    return {e.strip().lower() for e in os.getenv(name, "").split(",") if e.strip()}
+
+
+def role_of(email):
+    if email in emails("MODIFIER_EMAILS"):
+        return "modifier"
+    return "admin" if email in emails("ADMIN_EMAILS") else "customer"
+
+
+def alert(kind, email=""):
+    """Shows up in the Modifier's notifications."""
+    q("INSERT INTO events(at,kind,email,ip) VALUES(?,?,?,?)", time.time(), kind, email[:80], request.remote_addr)
+
+
+hits = {}
+
+
+@app.before_request
+def guard():
+    if request.method == "POST":
+        if request.headers.get("X-BB") != "1":  # other websites cannot send this header
+            return fail("Bad request", 403)
+        now, ip = time.time(), request.remote_addr
+        recent = [t for t in hits.get(ip, []) if now - t < 60] + [now]
+        hits[ip] = recent
+        if len(recent) > 60:
+            if len(recent) == 61:
+                alert("Spam: too many requests")
+            return fail("Too many requests. Wait a minute.", 429)
+
+
+@app.after_request
+def headers(r):
+    r.headers["X-Content-Type-Options"] = "nosniff"
+    r.headers["X-Frame-Options"] = "DENY"
+    if request.path.startswith("/api/") and request.path != "/api/menu":
+        r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def need(*roles):
+    def wrap(fn):
+        @wraps(fn)
+        def inner(*a, **kw):
+            u = one("SELECT * FROM users WHERE email=?", session.get("email"))
+            if not u or u["blocked"]:
+                session.pop("email", None)
+                return fail("Please log in.", 401)
+            if roles and role_of(u["email"]) not in roles:
+                alert("Tried to open a staff action", u["email"])
+                return fail("Not allowed.", 403)
+            g.user, g.role = u, role_of(u["email"])
+            return fn(*a, **kw)
+        return inner
+    return wrap
+
+
+def body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+# ---------- email (sent in the background so no screen freezes) ----------
+def send_mail(to, subject, text):
+    user, pw = os.getenv("SMTP_USER", ""), "".join(os.getenv("SMTP_PASSWORD", "").split())
+    if os.getenv("DEMO") == "1":
+        print(f"\n[DEMO MAIL] to {to}: {text}\n", flush=True)
+    if not (user and pw):
+        return
+
+    def work():
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = user, to, subject
+        msg.set_content(text)
         try:
-            if port == 465:
-                server = smtplib.SMTP_SSL("smtp.gmail.com", port, timeout=10, context=tls)
-            else:
-                server = smtplib.SMTP("smtp.gmail.com", port, timeout=10)
-            with server:
-                if port == 587:
-                    server.starttls(context=tls)
-                server.login(sender, password)
-                server.send_message(msg)
-            return True
-        except (smtplib.SMTPException, OSError, UnicodeError) as e:
-            print(f"EMAIL ERROR (port {port}):", type(e).__name__, e)
-            st.session_state.mail_problem = mail_problem(e)
-            if isinstance(e, smtplib.SMTPAuthenticationError):
-                break
-    return False
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15, context=ssl.create_default_context()) as s:
+                s.login(user, pw)
+                s.send_message(msg)
+        except (smtplib.SMTPException, OSError) as e:
+            print("EMAIL ERROR:", e, flush=True)
+
+    threading.Thread(target=work, daemon=True).start()
 
 
-def send_code(email):
-    run("INSERT OR IGNORE INTO users(email) VALUES(?)", (email,))
-    u, now = user(email), time.time()
-    if u["banned"]:
-        return st.error("This account is blocked. Contact the admin.")
-    if now < u["locked_until"]:
-        return st.error(f"Locked. Try again after {clock(u['locked_until'])}.")
-    if now - u["sent"] < 60:
-        return st.warning("Wait 1 minute before asking for a new code.")
-    code = f"{secrets.randbelow(10**6):06d}"
-    run("UPDATE users SET code=?, expires=?, sent=? WHERE email=?",
-        (hashlib.sha256(code.encode()).hexdigest(), now + 300, now, email))
-    st.session_state.pending = email
-    if send_mail(email, "Your login code", f"Code: {code} (valid 5 minutes)"):
-        st.success("Code sent to your college email.")
-    elif secret("DEMO", False):
-        st.info(f"Demo mode. Your code is {code}")
-    else:
-        run("UPDATE users SET sent=0 WHERE email=?", (email,))
-        st.error(f"We couldn't send the email. {st.session_state.mail_problem}")
+# ---------- sign up and log in: password first, then a code by email ----------
+def digest(code):
+    return hashlib.sha256(code.encode()).hexdigest()
 
 
-def check_code(email, code):
-    u, now = user(email), time.time()
-    if u["banned"] or now < u["locked_until"]:
-        return st.error("This account is locked.")
-    good = u["code"] and now < u["expires"] and hmac.compare_digest(
-        u["code"], hashlib.sha256(code.encode()).hexdigest())
-    if good:
-        run("UPDATE users SET code=NULL, fails=0 WHERE email=?", (email,))
-        st.session_state.email = email
-        st.rerun()
-    fails = u["fails"] + 1
-    if fails >= 5:
-        minutes = 15 * 2 ** min(u["locks"], 6)  # 15, 30, 60 ... longer each time
-        run("UPDATE users SET fails=0, locks=locks+1, locked_until=?, code=NULL WHERE email=?",
-            (now + minutes * 60, email))
-        st.error(f"Too many wrong tries. Locked for {minutes} minutes.")
-    else:
-        run("UPDATE users SET fails=? WHERE email=?", (fails, email))
-        st.error(f"Wrong or expired code. {5 - fails} tries left.")
-
-
-def login():
-    with st.form("email_form"):
-        email = st.text_input("College email", placeholder="name" + DOMAIN).strip().lower()
-        ask = st.form_submit_button("Send code", type="primary", width="stretch")
-    if ask:
-        if email in [a.strip().lower() for a in secret("ADMIN_EMAIL").split(",") if a.strip()] or (email.endswith(DOMAIN) and email.count("@") == 1 and len(email) > len(DOMAIN)):
-            send_code(email)
-        else:
-            st.error(f"Use your {DOMAIN} email.")
-    if "pending" in st.session_state:
-        with st.form("code_form"):
-            code = st.text_input("6-digit code", max_chars=6, autocomplete="one-time-code")
-            if st.form_submit_button("Log in", type="primary", width="stretch"):
-                check_code(st.session_state.pending, code.strip())
-
-
-def place_order(email, item, qty, mins, free):
+def start_code(email, pw_hash):
     now = time.time()
-    arrive, prep = now + mins * 60, MENU[item][1]
-    slot = arrive // 300 * 300
-    con = sqlite3.connect("nescafe.db", timeout=10, isolation_level=None)
+    old = one("SELECT sent FROM otps WHERE email=?", email)
+    if old and now - old["sent"] < 60:
+        return fail("Wait 1 minute before asking for a new code.", 429)
+    code = f"{secrets.randbelow(10**6):06d}"
+    q("INSERT OR REPLACE INTO otps VALUES(?,?,?,?,?,0)", email, digest(code), pw_hash, now + 300, now)
+    send_mail(email, "BreakBiters code", f"Your code is {code}. It is valid for 5 minutes.")
+    session["pending"] = email
+    return jsonify(ok=True)
+
+
+@app.post("/api/signup")
+def signup():
+    d = body()
+    email, pw = str(d.get("email", "")).strip().lower(), str(d.get("password", ""))
+    staff = role_of(email) != "customer"
+    if not (staff or re.fullmatch(r"[a-z0-9._+-]+" + re.escape(DOMAIN), email)):
+        return fail(f"Use your {DOMAIN} email.")
+    if not 8 <= len(pw) <= 128:
+        return fail("Password needs 8 or more characters.")
+    if d.get("agree") is not True:
+        return fail("Tick the box to accept the terms.")
+    if one("SELECT 1 FROM users WHERE email=?", email):
+        return fail("Account exists. Log in instead.")
+    return start_code(email, generate_password_hash(pw))
+
+
+@app.post("/api/login")
+def login():
+    d = body()
+    email, pw = str(d.get("email", "")).strip().lower(), str(d.get("password", ""))[:128]
+    k, now = f"{email}|{request.remote_addr}", time.time()  # a stranger can't lock your own device
+    lock = one("SELECT * FROM locks WHERE k=?", k)
+    if lock and now < lock["until"]:
+        return fail("Too many wrong tries. Try again later.", 429)
+    u = one("SELECT * FROM users WHERE email=?", email)
+    if not u or not check_password_hash(u["pw"], pw):
+        fails = (lock["fails"] if lock else 0) + 1
+        until = now + 15 * 60 * 2 ** min(fails // 5 - 1, 6) if fails % 5 == 0 else 0
+        q("INSERT OR REPLACE INTO locks VALUES(?,?,?)", k, fails, until)
+        if until:
+            alert("Locked: repeated wrong password", email)
+        if role_of(email) != "customer":
+            alert("Wrong password on a staff account", email)
+        return fail("Wrong email or password.", 401)
+    if u["blocked"]:
+        return fail("This account is blocked.", 403)
+    q("DELETE FROM locks WHERE k=?", k)
+    return start_code(email, None)
+
+
+@app.post("/api/verify")
+def verify():
+    email, code = session.get("pending"), str(body().get("code", ""))
+    o = one("SELECT * FROM otps WHERE email=?", email)
+    if not o or time.time() > o["expires"] or o["tries"] >= 5:
+        return fail("Code expired. Start again.")
+    if not hmac.compare_digest(o["code"], digest(code)):
+        q("UPDATE otps SET tries=tries+1 WHERE email=?", email)
+        if o["tries"] == 4:
+            alert("5 wrong email codes", email)
+        return fail("Wrong code.")
+    if o["pw"]:
+        q("INSERT OR IGNORE INTO users(email,pw,accepted) VALUES(?,?,?)", email, o["pw"], time.time())
+    q("DELETE FROM otps WHERE email=?", email)
+    session.clear()
+    session["email"] = email
+    return jsonify(ok=True)
+
+
+@app.post("/api/logout")
+def logout():
+    session.clear()
+    return jsonify(ok=True)
+
+
+@app.get("/api/me")
+@need()
+def me():
+    return jsonify(email=g.user["email"], role=g.role, tokens=g.user["tokens"], upi=os.getenv("UPI_ID", ""))
+
+
+# ---------- menu (cached: it rarely changes) ----------
+@lru_cache(maxsize=1)
+def menu():
+    return {m["id"]: m for m in json.loads((ROOT / "menu.json").read_text())}
+
+
+@app.get("/api/menu")
+def get_menu():
+    r = jsonify(list(menu().values()))
+    r.headers["Cache-Control"] = "public, max-age=300"
+    return r
+
+
+# ---------- orders ----------
+def approval_on():
+    """ON (the default): the Modifier must complete each UPI transaction."""
+    row = one("SELECT v FROM settings WHERE k='approval'")
+    return not row or row["v"] == "1"
+
+
+def load_orders(where, args):
+    """One query for orders and their items together, so there is no N+1."""
+    rows = q(f"""SELECT o.*, i.name, i.qty, i.price FROM orders o JOIN items i ON i.order_id=o.id
+                 WHERE {where} ORDER BY o.eta, o.id""", *args)
+    out = {}
+    for r in rows:
+        o = out.setdefault(r["id"], {k: r[k] for k in
+                           ("id", "email", "status", "total", "pay", "ref", "created", "eta", "free")} | {"items": []})
+        o["items"].append({"name": r["name"], "qty": r["qty"], "price": r["price"]})
+    return list(out.values())
+
+
+@app.get("/api/orders")
+@need()
+def orders():
+    if g.role == "admin":
+        return jsonify(orders=load_orders("o.status IN (?,?,?)", ACTIVE[1:]), now=time.time())
+    return jsonify(orders=load_orders("o.email=? AND o.status IN (?,?,?,?)", (g.user["email"], *ACTIVE)),
+                   now=time.time())
+
+
+@app.post("/api/orders")
+@need("customer")
+def place():
+    d, email, now = body(), g.user["email"], time.time()
     try:
-        con.execute("BEGIN IMMEDIATE")  # stops two people taking the last place
-        mine = con.execute("SELECT 1 FROM orders WHERE email=? AND status IN (?,?,?)",
-                           (email, *ACTIVE)).fetchone()
-        used = con.execute("""SELECT COALESCE(SUM(qty),0) FROM orders WHERE arrive>=? AND arrive<?
-                           AND status NOT IN ('Cancelled','No-show')""", (slot, slot + 300)).fetchone()[0]
-        if mine:
-            error = "You already have an active order."
-        elif used + qty > SLOT_CAP:
-            error = "That time is full. Pick another time."
-        elif free and con.execute("UPDATE users SET tokens=tokens-? WHERE email=? AND tokens>=?",
-                                  (FREE_AT, email, FREE_AT)).rowcount == 0:
-            error = "Not enough tokens."
-        else:
-            error = None
-            con.execute("""INSERT INTO orders(email,item,qty,prep,arrive,created,status,free)
-                        VALUES(?,?,?,?,?,?,'Waiting',?)""", (email, item, qty, prep, arrive, now, int(free)))
+        cart = {k: int(v) for k, v in d["cart"].items() if int(v) > 0}
+        mins, pay = int(d["mins"]), d["pay"]
+        items = [(menu()[k], n) for k, n in cart.items()]
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return fail("Bad order.")
+    count = sum(cart.values())
+    if not 1 <= count <= 8 or not 2 <= mins <= 60 or pay not in ("counter", "upi"):
+        return fail("Choose 1 to 8 items and a time.")
+    ref = str(d.get("ref", ""))
+    if pay == "upi" and not (os.getenv("UPI_ID") and re.fullmatch(r"\d{12}", ref)):
+        return fail("Enter the 12-digit UPI reference number.")
+    total = sum(m["price"] * n for m, n in items)
+    free = bool(d.get("free"))
+    eta = now + max(mins, max(m["prep"] for m, _ in items)) * 60
+    slot = eta // 300 * 300
+    con = db()
+    con.execute("BEGIN IMMEDIATE")  # stops two people taking the last place
+    try:
+        u = one("SELECT tokens,noshows FROM users WHERE email=?", email)
+        used = one("""SELECT COALESCE(SUM(i.qty),0) n FROM orders o JOIN items i ON i.order_id=o.id
+                      WHERE o.eta>=? AND o.eta<? AND o.status NOT IN ('Cancelled','Rejected')""",
+                   slot, slot + 300)["n"]
+        problem = ("Ordering is paused after 2 missed pickups." if u["noshows"] >= 2 else
+                   "You already have an active order." if one(
+                       "SELECT 1 FROM orders WHERE email=? AND status IN (?,?,?,?)", email, *ACTIVE) else
+                   "That time is full. Pick another." if used + count > SLOT_CAP else
+                   "Not enough tokens." if free and u["tokens"] < FREE_AT else None)
+        if problem:
+            con.execute("ROLLBACK")
+            return fail(problem, 409)
+        if free:  # the cheapest item is free
+            total -= min(m["price"] for m, _ in items)
+            q("UPDATE users SET tokens=tokens-? WHERE email=?", FREE_AT, email)
+        status = "Payment check" if pay == "upi" and approval_on() else "Waiting"
+        oid = con.execute("INSERT INTO orders(email,status,total,pay,ref,created,eta,free) VALUES(?,?,?,?,?,?,?,?)",
+                          (email, status, total, pay, ref, now, eta, int(free))).lastrowid
+        con.executemany("INSERT INTO items VALUES(?,?,?,?)", [(oid, m["name"], n, m["price"]) for m, n in items])
         con.execute("COMMIT")
-        return error
-    finally:
-        con.close()
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return jsonify(id=oid, status=status)
 
 
-@st.fragment(run_every=5)
-def my_order(email):
-    rows = run("SELECT * FROM orders WHERE email=? AND status IN (?,?,?)", (email, *ACTIVE))
+MOVES = {"admin": {"Accepted": "Waiting", "Rejected": "Waiting", "Ready": "Accepted",
+                   "Collected": "Ready", "No-show": "Ready"},
+         "customer": {"Cancelled": ("Waiting", "Payment check")}}
+
+
+@app.post("/api/orders/<int:oid>")
+@need("admin", "customer")
+def move(oid):
+    to = str(body().get("status", ""))
+    before = MOVES[g.role].get(to)
+    o = one("SELECT * FROM orders WHERE id=?", oid)
+    if not before or not o or (g.role == "customer" and o["email"] != g.user["email"]):
+        return fail("Not allowed.", 403)
+    allowed = before if isinstance(before, tuple) else (before,)
+    if o["status"] not in allowed or not q("UPDATE orders SET status=? WHERE id=? AND status=? RETURNING id",
+                                           to, oid, o["status"]):
+        return fail("This order already changed.", 409)
+    if to in ("Cancelled", "Rejected") and o["free"]:
+        q("UPDATE users SET tokens=tokens+? WHERE email=?", FREE_AT, o["email"])
+    if to == "Collected" and not o["free"]:
+        q("UPDATE users SET tokens=tokens+1 WHERE email=?", o["email"])
+    if to == "No-show":
+        q("UPDATE users SET noshows=noshows+1 WHERE email=?", o["email"])
+    if to in ("Accepted", "Ready", "Rejected"):
+        send_mail(o["email"], "BreakBiters order", f"Order #{oid} is {to.lower()}.")
+    return jsonify(ok=True)
+
+
+# ---------- payments (Modifier only) ----------
+@app.get("/api/payments")
+@need("modifier")
+def payments():
+    return jsonify(approval=approval_on(), orders=load_orders("o.status=?", ("Payment check",)))
+
+
+@app.post("/api/payments")
+@need("modifier")
+def payments_action():
+    d = body()
+    if isinstance(d.get("approval"), bool):
+        q("INSERT OR REPLACE INTO settings VALUES('approval',?)", "1" if d["approval"] else "0")
+        return jsonify(ok=True)
+    oid, ok = d.get("id"), d.get("ok")
+    if not isinstance(oid, int) or not isinstance(ok, bool):
+        return fail("Bad request.")
+    rows = q("UPDATE orders SET status=? WHERE id=? AND status='Payment check' RETURNING email,free",
+             "Waiting" if ok else "Rejected", oid)
     if not rows:
-        st.rerun()
-    o = rows[0]
-    st.subheader(f"Order #{o['id']}")
-    st.write(f"**{o['qty']} × {o['item']}**")
-    st.progress((ACTIVE.index(o["status"]) + 1) / 3, text=o["status"])
-    st.write(f"Pick up around {clock(o['arrive'])}")
-    if o["status"] == "Ready":
-        st.success("Your order is ready. Collect it now.")
-    if o["status"] == "Waiting" and st.button("Cancel order"):
-        changed = run("UPDATE orders SET status='Cancelled' WHERE id=? AND status='Waiting' RETURNING free", (o["id"],))
-        if changed and changed[0]["free"]:
-            run("UPDATE users SET tokens=tokens+? WHERE email=?", (FREE_AT, email))
-        st.rerun()
+        return fail("This order already changed.", 409)
+    if not ok and rows[0]["free"]:
+        q("UPDATE users SET tokens=tokens+? WHERE email=?", FREE_AT, rows[0]["email"])
+    return jsonify(ok=True)
 
 
-def student(u):
-    run("INSERT OR IGNORE INTO extra(email) VALUES(?)", (u["email"],))
-    extra = run("SELECT * FROM extra WHERE email=?", (u["email"],))[0]
-    if not extra["accepted"]:
-        st.subheader("Terms and conditions")
-        st.markdown(TERMS)
-        if st.checkbox("I agree") and st.button("Continue", type="primary"):
-            run("UPDATE extra SET accepted=? WHERE email=?", (time.time(), u["email"]))
-            st.rerun()
-        return
-    if u["tokens"] and extra["earned"] and time.time() - extra["earned"] > TOKEN_DAYS * 86400:
-        run("UPDATE users SET tokens=0 WHERE email=?", (u["email"],))
-        u = user(u["email"])
-    st.progress(min(u["tokens"] / FREE_AT, 1.0), text=f"{u['tokens']} of {FREE_AT} tokens for a free coffee")
-    if run("SELECT 1 FROM orders WHERE email=? AND status IN (?,?,?)", (u["email"], *ACTIVE)):
-        return my_order(u["email"])
-    if u["noshows"] >= 2:
-        return st.error("Ordering is paused after 2 missed pickups. Contact the admin.")
-    item = st.radio("Menu", MENU, format_func=lambda i: f"**{i}**, ₹{MENU[i][0]}",
-                    captions=[f"Takes {m} min" for _, m in MENU.values()])
-    free = item == "Coffee" and u["tokens"] >= FREE_AT and st.checkbox("Use tokens for a free coffee")
-    qty = 1 if free else st.number_input("Quantity", 1, 5, 1)
-    place = st.selectbox("Where are you now?", PLACES)
-    mins = st.select_slider("Minutes until you reach", [2, 5, 10, 15, 20, 30, 45, 60], value=PLACES[place])
-    total = 0 if free else MENU[item][0] * qty
-    st.write(f"Pay **₹{total}** at the counter.")
-    if ui.hold_button(f"Hold to order {qty} × {item}"):
-        error = place_order(u["email"], item, qty, mins, free)
-        if error:
-            st.error(error)
-        else:
-            st.session_state.done = True
-            st.rerun()
+# ---------- accounts ----------
+@app.get("/api/staff")
+@need("admin", "modifier")
+def staff():
+    users = [dict(r) | {"role": role_of(r["email"])} for r in
+             q("""SELECT u.email,u.blocked,u.noshows, r.by AS asked FROM users u
+                  LEFT JOIN requests r ON r.email=u.email ORDER BY u.email""")]
+    events = []
+    if g.role == "modifier":
+        events = [dict(r) for r in q("SELECT * FROM events WHERE seen=0 ORDER BY id DESC LIMIT 50")]
+    return jsonify(users=users, events=events)
 
 
-def finish(o, status):
-    if not run("UPDATE orders SET status=? WHERE id=? AND status=? RETURNING id", (status, o["id"], o["status"])):
-        return
-    if status == "Ready":
-        send_mail(o["email"], "Order ready", f"Order #{o['id']} is ready.")
-    if status == "No-show":
-        run("UPDATE users SET noshows=noshows+1 WHERE email=?", (o["email"],))
-    if status == "Collected" and not o["free"]:
-        day = time.time() - 86400
-        count = run("""SELECT COUNT(*) c FROM orders WHERE email=? AND status='Collected'
-                    AND free=0 AND created>?""", (o["email"], day))[0]["c"]
-        if count <= 2:  # at most 2 tokens in 24 hours
-            run("UPDATE users SET tokens=tokens+1 WHERE email=?", (o["email"],))
-            run("INSERT OR IGNORE INTO extra(email) VALUES(?)", (o["email"],))
-            run("UPDATE extra SET earned=? WHERE email=?", (time.time(), o["email"]))
-
-
-@st.fragment(run_every=5)
-def queue():
-    # Start-by time = arrival minus cooking time. Old orders move up after 10 minutes.
-    rows = run("""SELECT * FROM orders WHERE status IN (?,?,?)
-               ORDER BY MIN(arrive - prep*60, created + 600), id""", ACTIVE)
-    if not rows:
-        st.info("No active orders.")
-    for o in rows:
-        with st.container(border=True):
-            st.write(f"**#{o['id']}  {o['qty']} × {o['item']}**, {o['status']}")
-            st.caption(f"{o['email']}, arrives {clock(o['arrive'])}")
-            next_status = {"Waiting": "Preparing", "Preparing": "Ready", "Ready": "Collected"}[o["status"]]
-            a, b = st.columns(2)
-            if a.button(f"Mark {next_status.lower()}", key=f"n{o['id']}", width="stretch"):
-                finish(o, next_status)
-                st.rerun()
-            if o["status"] == "Ready" and b.button("No-show", key=f"x{o['id']}", width="stretch"):
-                finish(o, "No-show")
-                st.rerun()
-
-
-def admin():
-    orders_tab, users_tab = st.tabs(["Queue", "Accounts"])
-    with orders_tab:
-        queue()
-    with users_tab:
-        email = st.text_input("Student email").strip().lower()
-        u = user(email)
-        if u:
-            st.write(f"Blocked: {'yes' if u['banned'] else 'no'}. Missed pickups: {u['noshows']}")
-            a, b = st.columns(2)
-            if a.button("Block permanently", width="stretch"):
-                run("UPDATE users SET banned=1 WHERE email=?", (email,))
-                st.rerun()
-            if b.button("Unlock and reset", width="stretch"):
-                run("UPDATE users SET banned=0, locked_until=0, locks=0, fails=0, noshows=0 WHERE email=?", (email,))
-                st.rerun()
-
-
-ui.theme_button()
-if st.session_state.pop("loading", False):
-    ui.overlay("Brewing your break")
-if st.session_state.pop("done", False):
-    ui.overlay("Done")
-ui.intro()
-st.title("BreakBiters")
-st.caption("Order from Nescafe before your break, then just collect.")
-email = st.session_state.get("email")
-if not email:
-    login()
-else:
-    u = user(email)
-    if st.sidebar.button("Log out") or u["banned"]:
-        light = st.session_state.get("light", False)
-        st.session_state.clear()
-        st.session_state.update(light=light, started=True)
-        st.rerun()
-    st.sidebar.write(email)
-    if email in [a.strip().lower() for a in secret("ADMIN_EMAIL").split(",")]:
-        admin()
+@app.post("/api/staff")
+@need("admin", "modifier")
+def staff_action():
+    d = body()
+    act, email = d.get("action"), str(d.get("email", ""))
+    if act == "seen" and g.role == "modifier":
+        q("UPDATE events SET seen=1 WHERE id<=?", int(d.get("id", 0)))
+        return jsonify(ok=True)
+    if not one("SELECT 1 FROM users WHERE email=?", email):
+        return fail("No such account.", 404)
+    if email == g.user["email"] or (g.role == "admin" and role_of(email) != "customer"):
+        alert("Admin tried to change a staff account", g.user["email"])
+        return fail("Not allowed.", 403)
+    if act == "block":
+        q("UPDATE users SET blocked=1 WHERE email=?", email)
+    elif act == "ask" and g.role == "admin":
+        q("INSERT OR REPLACE INTO requests VALUES(?,?,?)", email, g.user["email"], time.time())
+        alert("Admin asks to unblock", email)
+    elif act == "unblock" and g.role == "modifier":
+        q("UPDATE users SET blocked=0, noshows=0 WHERE email=?", email)
+        q("DELETE FROM requests WHERE email=?", email)
+        q("DELETE FROM locks WHERE substr(k,1,?)=?", len(email) + 1, email + "|")
+    elif act == "delete" and g.role == "modifier":
+        q("UPDATE orders SET status='Cancelled' WHERE email=? AND status IN (?,?,?,?)", email, *ACTIVE)
+        q("UPDATE orders SET email='deleted account' WHERE email=?", email)
+        for table in ("users", "otps", "requests"):
+            q(f"DELETE FROM {table} WHERE email=?", email)
     else:
-        student(u)
+        alert("Tried an action without permission", g.user["email"])
+        return fail("Only the Modifier can do that.", 403)
+    return jsonify(ok=True)
+
+
+# ---------- pages ----------
+@app.get("/")
+def home():
+    return send_from_directory("static", "index.html")
+
+
+@app.get("/legal/<any(terms,privacy,refund):page>")
+def legal(page):
+    return send_from_directory("legal", page + ".html")
+
+
+if __name__ == "__main__":
+    app.run(port=int(os.getenv("PORT", 5000)), threaded=True)

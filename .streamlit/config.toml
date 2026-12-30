@@ -1,9 +1,0 @@
-[theme]
-base="dark"
-primaryColor="#B03A2E"
-backgroundColor="#1A110E"
-secondaryBackgroundColor="#2A1C17"
-textColor="#F5E9E2"
-borderColor="#4A342B"
-baseRadius="0.5rem"
-buttonRadius="0.5rem"

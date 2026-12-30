@@ -1,23 +1,24 @@
-# Nescafe pre-order
+# BreakBiters
 
-Students order before the break and collect without queuing.
+## Run on a Mac
+    pip3 install -r requirements.txt
+    cp .env.example .env        # then edit .env (keep an existing one)
+    python3 app.py
 
-## Run
-    pip install -r requirements.txt
-    cp .streamlit/secrets.example.toml .streamlit/secrets.toml   # Windows: copy
-    streamlit run app.py
+Open http://127.0.0.1:5000. (If port 5000 is busy, AirPlay uses it: run `PORT=8000 python3 app.py`.)
+With DEMO=1 the email codes appear in the Terminal.
 
-Set ADMIN_EMAIL to your own college email. DEMO shows login codes on screen, so never use it for real users.
+## Roles
+- Customer: any @iiitm.ac.in email.
+- Admin: emails in ADMIN_EMAILS. Accepts and finishes orders, blocks customers, asks to unblock.
+- Modifier: emails in MODIFIER_EMAILS. Sees alerts, blocks, unblocks and deletes accounts.
+Staff create their account on the same sign up page.
 
-## Demo (use two browsers)
-1. Student: log in, accept terms, order.
-2. Admin: Queue, mark preparing, ready, collected.
-3. Student: watch the status change and a token appear.
-4. Enter 5 wrong codes on another account to show the lock.
+## Menu
+Edit menu.json, put photos in static/, restart. The menu is cached.
 
-## Logic
-Start time = arrival time - cooking time. Orders older than 10 minutes move up.
-20 items per 5-minute slot. Lock: 15, 30, 60 minutes and longer.
-
-## Limits
-No online payment or GPS. Refresh logs you out. SQLite suits a demo; use a hosted database for launch.
+## Before real use
+- Set DEMO off, add a Gmail app password, host on https and set HTTPS=1.
+- UPI payments are NOT verified automatically. With Manual approval ON, the Modifier checks the money
+  and presses Complete transaction. With it OFF, the Admin must check the reference before accepting.
+- Use a real server such as gunicorn or waitress, with one process.

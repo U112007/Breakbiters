@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BreakBiters</title>
+<link rel="icon" href="/static/logo.svg">
+<link rel="stylesheet" href="/static/style.css">
+<div id="fill"></div>
+<header><a class="brand" href="/"><img src="/static/logo.svg" alt="">BreakBiters</a>
+  <nav><button id="theme" class="ghost">Theme</button><button id="out" class="ghost" hidden>Log out</button></nav></header>
+<section class="hero">
+  <div class="words"><h1>Order.<br>Break.<br>Bite.</h1><p>Skip the Nescafe queue.</p></div>
+  <canvas id="three" aria-label="3D coffee cup"></canvas>
+  <img class="plant" data-speed="-.18" src="/static/plant.svg" alt="Green plant with water droplets">
+</section>
+<main id="main"></main>
+<div id="loader" hidden role="status"><div class="ring"></div><span>Brewing</span></div>
+<div id="toast" role="alert"></div>
+<footer><a href="/legal/terms">Terms</a> <a href="/legal/privacy">Privacy</a> <a href="/legal/refund">Refunds</a></footer>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script src="/static/app.js"></script>
+<script type="module" src="/static/cup.js"></script>
+<script type="module" src="/static/party.js"></script>
+</html>
