@@ -116,8 +116,7 @@ function menuScreen() {
       const r = await api('orders', {cart, mins: +mins.value, pay: pay.value, ref: ref.value, free: free.checked});
       cart = {};
       await start();
-      if (r.status === 'Payment check') toast('Waiting for payment approval');
-      else celebrate('Your order is placed.');
+      celebrate(r.status === 'Payment check' ? 'Waiting for payment approval.' : 'Your order is placed.');
     }
     catch (e) { toast(e.message); }
   });
