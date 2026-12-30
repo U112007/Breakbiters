@@ -65,7 +65,7 @@ function codeScreen() {
 
 // ---------- customer ----------
 function celebrate(line) {
-  const label = 'Two smiling coffee cups saying cheers, with a smiling sandwich and Maggi';
+  const label = 'Two coffee cups saying cheers on a leafy pond, with a sandwich and Maggi';
   // flat picture is the backup if 3D cannot load
   const art = window.cheers3d ? el('canvas', {ariaLabel: label, role: 'img'}) : el('img', {src: '/static/party.svg', alt: label});
   const box = el('div', {id: 'party', role: 'dialog'}, art, el('h2', {textContent: 'Congratulations! Cheers!'}), el('p', {textContent: line}));
@@ -75,12 +75,47 @@ function celebrate(line) {
   if (window.cheers3d) try { stop = window.cheers3d(art); } catch { art.replaceWith(el('img', {src: '/static/party.svg', alt: label})); }
 }
 
+// Hold: the page fades away, only the button stays, then it breaks into pieces.
 function holdButton(text, done) {
-  let t;
-  const b = button(text);
-  const stop = () => { clearTimeout(t); t = null; b.classList.remove('holding'); };
-  const go = () => { if (t) return; b.classList.add('holding'); t = setTimeout(() => { stop(); done(); }, 1200); };
-  b.onpointerdown = go; b.onpointerup = b.onpointerleave = b.onpointercancel = b.onblur = stop;
+  let timer, veil, copy, busy = false;
+  const b = button(text, null, 'hold');
+  const clean = () => { veil?.remove(); copy?.remove(); veil = copy = null; b.style.visibility = ''; };
+  const stop = () => { if (busy) return; clearTimeout(timer); timer = null; clean(); };
+  const go = () => {
+    if (timer || busy) return;
+    const r = b.getBoundingClientRect();
+    veil = el('div', {id: 'veil'});
+    copy = el('div', {className: 'holdcopy'}, el('i'), el('span', {textContent: 'Keep holding'}));
+    Object.assign(copy.style, {left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px'});
+    document.body.append(veil, copy);
+    timer = setTimeout(shatter, 1500);
+  };
+  const shatter = () => {
+    busy = true; timer = null;
+    const finish = async () => { await done(); clean(); busy = false; };
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return finish();
+    navigator.vibrate?.(40);
+    const r = copy.getBoundingClientRect(), cols = 12, rows = 4;
+    b.style.visibility = 'hidden';
+    copy.remove();
+    const flights = [];
+    for (let x = 0; x < cols; x++) for (let y = 0; y < rows; y++) {
+      const bit = el('b', {className: 'shard'});
+      Object.assign(bit.style, {left: r.left + x * r.width / cols + 'px', top: r.top + y * r.height / rows + 'px',
+        width: r.width / cols + 1 + 'px', height: r.height / rows + 1 + 'px'});
+      document.body.append(bit);
+      const dx = (x - cols / 2) * 24 + (Math.random() - .5) * 90, dy = (y - rows / 2) * 40 - 60 - Math.random() * 90;
+      const fly = bit.animate([{transform: 'none', opacity: 1},
+        {transform: `translate(${dx}px,${dy}px) rotate(${dx}deg)`, opacity: 1, offset: .45},
+        {transform: `translate(${dx * 1.5}px,${dy + 320}px) rotate(${dx * 3}deg) scale(.3)`, opacity: 0}],
+        {duration: 900 + Math.random() * 300, easing: 'cubic-bezier(.2,.6,.5,1)', fill: 'forwards'});
+      flights.push(fly.finished.then(() => bit.remove()));
+    }
+    Promise.all(flights).then(finish);
+  };
+  b.onpointerdown = e => { b.setPointerCapture?.(e.pointerId); go(); };
+  b.onpointerup = b.onpointercancel = b.onblur = stop;
+  b.oncontextmenu = e => e.preventDefault();
   b.onkeydown = e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); go(); } };
   b.onkeyup = stop;
   return b;
