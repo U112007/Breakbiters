@@ -22,3 +22,8 @@ Edit menu.json, put photos in static/, restart. The menu is cached.
 - UPI payments are NOT verified automatically. With Manual approval ON, the Modifier checks the money
   and presses Complete transaction. With it OFF, the Admin must check the reference before accepting.
 - Use a real server such as gunicorn or waitress, with one process.
+
+## Use Supabase for the data
+1. Make a Supabase project, press Connect, copy the **Transaction pooler** URL and put your database password in it.
+2. Set it as `DATABASE_URL`. The tables are created on the first start. Without it the app uses the local SQLite file.
+3. On a live host also set `HTTPS=1` and a long random `SECRET_KEY`, and leave `DEMO` unset.
