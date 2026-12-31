@@ -1,5 +1,5 @@
 const $ = s => document.querySelector(s), main = $('#main');
-let me, menu, cart = {}, timer, lastOrders = '';
+let me, menu, cart = {}, extras = {}, timer, lastOrders = '';
 
 // build elements with text only, so user data can never run as HTML
 function el(tag, props = {}, ...kids) {
@@ -121,12 +121,83 @@ function holdButton(text, done) {
   return b;
 }
 
-function menuScreen() {
-  const total = () => menu.reduce((s, m) => s + m.price * (cart[m.id] || 0), 0);
+// options with one pill that glides to the tapped choice
+function pills(label, choices, value, onchange = () => {}) {
+  const pill = el('i', {className: 'pill', ariaHidden: true});
+  const box = el('div', {className: 'pills', role: 'group', ariaLabel: label}, pill);
+  const buttons = choices.map(([v, text]) => button(text, () => { box.value = v; move(); onchange(); }, 'plain'));
+  const move = () => buttons.forEach((b, i) => {
+    const on = choices[i][0] === box.value;
+    b.setAttribute('aria-pressed', on);
+    if (on) Object.assign(pill.style, {width: b.offsetWidth + 'px', height: b.offsetHeight + 'px',
+      transform: `translate(${b.offsetLeft}px,${b.offsetTop}px)`});
+  });
+  box.append(...buttons);
+  box.value = value;
+  new ResizeObserver(move).observe(box);
+  return box;
+}
+
+const HEART = 'M12 21C5 16 2 12.5 2 8.5 2 5.5 4.3 3 7.3 3c2 0 3.7 1.1 4.7 2.8C13 4.100 14.700 3 16.700 3 19.700 3 22 5.500 22 8.500c0 4-3 7.500-10 12.500z';
+function heart(m, likes, changed) {
+  const b = button('', null, 'plain heart'), n = el('span');
+  b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><clipPath id="h-${m.id}"><path d="${HEART}"/></clipPath>
+    <g clip-path="url(#h-${m.id})"><g class="liquid"><path class="wave" d="M-24 4q6-3 12 0t12 0 12 0 12 0V30H-24z"/></g></g><path class="edge" d="${HEART}"/></svg>`;
+  b.append(n);
+  const set = on => {
+    likes.mine = likes.mine.filter(i => i !== m.id).concat(on ? m.id : []);
+    b.setAttribute('aria-pressed', on);
+    b.ariaLabel = `Like ${m.name}`;
+    n.textContent = likes.counts[m.id] || 0;
+  };
+  const flip = on => { likes.counts[m.id] = (likes.counts[m.id] || 0) + (on ? 1 : -1); set(on); changed(); };
+  b.onclick = () => {
+    const on = !likes.mine.includes(m.id);
+    optimistic(() => flip(on), () => flip(!on), () => api('likes', {item: m.id, on}));
+  };
+  set(likes.mine.includes(m.id));
+  return b;
+}
+
+// the food picture flies from the card to the top of the sheet, and back
+function move(from, to, change) {
+  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return change();
+  from.style.viewTransitionName = 'food';
+  document.startViewTransition(() => { from.style.viewTransitionName = ''; to.style.viewTransitionName = 'food'; change(); })
+    .finished.finally(() => to.style.viewTransitionName = '');
+}
+
+function openItem(m, thumb, changed) {
+  const picked = extras[m.id] ||= new Set();
+  const big = el('img', {src: m.img, alt: m.name}), price = el('h3');
+  const draw = () => price.textContent = '₹' + unit(m);
+  const chips = m.extras.map(x => {
+    const c = button(`${x.name}${x.price ? ' +₹' + x.price : ' free'}`, () => {
+      picked.has(x.id) ? picked.delete(x.id) : picked.add(x.id);
+      c.setAttribute('aria-pressed', picked.has(x.id)); draw(); changed();
+    }, 'plain chip');
+    c.setAttribute('aria-pressed', picked.has(x.id));
+    return c;
+  });
+  const sheet = el('dialog', {className: 'sheet', ariaLabel: m.name});
+  const close = () => move(big, thumb, () => { sheet.close(); sheet.remove(); });
+  sheet.append(big, el('div', {className: 'row'}, el('h2', {textContent: m.name}), price),
+    chips.length ? el('div', {}, el('p', {textContent: 'Add extras and sauces'}), el('div', {className: 'chips'}, chips))
+      : el('p', {className: 'mute', textContent: `Ready in about ${m.prep} min.`}),
+    button('Done', close));
+  sheet.oncancel = e => { e.preventDefault(); close(); };
+  draw();
+  move(thumb, big, () => { document.body.append(sheet); sheet.showModal(); });
+}
+
+const chosen = m => m.extras.filter(x => extras[m.id]?.has(x.id));
+const unit = m => m.price + chosen(m).reduce((s, x) => s + x.price, 0);
+
+function menuScreen(likes) {
+  const total = () => menu.reduce((s, m) => s + unit(m) * (cart[m.id] || 0), 0);
   const sum = el('h2');
-  const mins = el('select', {}, [2, 5, 10, 15, 20, 30, 45, 60].map(v => el('option', {value: v, textContent: `I will reach in ${v} min`, selected: v === 10})));
-  const pay = el('select', {}, el('option', {value: 'counter', textContent: 'Pay at the counter'}),
-    me.upi && el('option', {value: 'upi', textContent: 'Pay by UPI'}));
+  const mins = pills('I will reach in', [2, 5, 10, 15, 20, 30, 45, 60].map(v => [v, `${v} min`]), 10);
+  const pay = pills('Payment', [['counter', 'Pay at the counter'], ...(me.upi ? [['upi', 'Pay by UPI']] : [])], 'counter', () => update());
   const ref = el('input', {placeholder: '12-digit UPI reference number', inputMode: 'numeric', maxLength: 12});
   const upi = el('a', {textContent: 'Open UPI app'});
   const upiBox = el('div', {hidden: true}, el('p', {textContent: `Pay to ${me.upi}, then type the reference number.`}), upi, ref);
@@ -137,26 +208,44 @@ function menuScreen() {
     upiBox.hidden = pay.value !== 'upi';
     upi.href = `upi://pay?pa=${me.upi}&pn=BreakBiters&am=${due()}&cu=INR`;
   };
-  pay.onchange = free.onchange = update;
-  const cards = menu.map(m => {
-    const n = el('b', {textContent: cart[m.id] || 0});
+  free.onchange = update;
+  const grid = el('div', {className: 'grid menu'});
+  // most liked first; only reorders when the screen is opened, so cards don't jump under your finger
+  const count = m => likes.counts[m.id] || 0;
+  const badge = el('span', {className: 'badge', textContent: 'Most recommended'});
+  const nodes = {};
+  const rank = () => {
+    const top = [...menu].sort((a, b) => count(b) - count(a))[0];
+    count(top) ? nodes[top.id].prepend(badge) : badge.remove();
+  };
+  [...menu].sort((a, b) => count(b) - count(a)).forEach(m => {
+    const n = el('b', {textContent: cart[m.id] || 0}), price = el('h3'), added = el('p', {className: 'mute'});
     const step = d => { cart[m.id] = Math.max(0, Math.min(8, (cart[m.id] || 0) + d)); n.textContent = cart[m.id]; update(); };
-    return reveal(el('article', {className: 'card'}, el('img', {src: m.img, alt: m.name, loading: 'lazy'}),
-      el('div', {className: 'row'}, el('h3', {textContent: m.name}), el('h3', {textContent: '₹' + m.price})),
-      el('div', {className: 'row'}, el('span', {className: 'mute', textContent: `${m.prep} min`}),
+    const changed = () => { price.textContent = '₹' + unit(m); added.textContent = chosen(m).map(x => x.name).join(', '); update(); };
+    const img = el('img', {src: m.img, alt: m.name, loading: 'lazy'});
+    const open = button('', () => openItem(m, img, changed), 'plain photo');
+    open.ariaLabel = `Open ${m.name}`;
+    open.append(img);
+    price.textContent = '₹' + unit(m);
+    added.textContent = chosen(m).map(x => x.name).join(', ');
+    nodes[m.id] = reveal(el('article', {className: 'card'}, open,
+      el('div', {className: 'row'}, el('h3', {textContent: m.name}), price), added,
+      el('div', {className: 'row'}, el('span', {className: 'mute', textContent: `${m.prep} min`}), heart(m, likes, rank),
         el('span', {}, button('−', () => step(-1)), n, ' ', button('+', () => step(1))))));
+    grid.append(nodes[m.id]);
   });
+  rank();
   const order = holdButton('Hold to order', async () => {
     try {
-      const r = await api('orders', {cart, mins: +mins.value, pay: pay.value, ref: ref.value, free: free.checked});
-      cart = {};
+      const r = await api('orders', {cart, extras: Object.fromEntries(Object.entries(extras).map(([k, v]) => [k, [...v]])), mins: mins.value, pay: pay.value, ref: ref.value, free: free.checked});
+      cart = {}; extras = {};
       await start();
       celebrate(r.status === 'Payment check' ? 'Waiting for payment approval.' : 'Your order is placed.');
     }
     catch (e) { toast(e.message); }
   });
-  main.replaceChildren(el('div', {className: 'grid menu'}, cards),
-    reveal(el('div', {className: 'card form'}, el('h2', {textContent: 'Checkout'}), mins, pay, upiBox,
+  main.replaceChildren(grid,
+    reveal(el('div', {className: 'card form'}, el('h2', {textContent: 'Checkout'}), el('p', {textContent: 'I will reach in'}), mins, el('p', {textContent: 'Payment'}), pay, upiBox,
       el('p', {className: 'mute', textContent: `Tokens: ${me.tokens} of 5`}),
       me.tokens >= 5 && el('label', {}, free, ' Use 5 tokens: cheapest item free'), sum, order)));
   update();
@@ -289,7 +378,7 @@ async function start() {
     if (me.role === 'customer') {
       const [m, o] = await Promise.all([menu || api('menu'), api('orders')]);
       menu = m;
-      o.orders.length ? trackScreen(o.orders[0], o.now - Date.now() / 1000) : menuScreen();
+      o.orders.length ? trackScreen(o.orders[0], o.now - Date.now() / 1000) : menuScreen(await api('likes'));
     } else {
       await staffScreen();
       let busy = false;
@@ -306,5 +395,5 @@ async function start() {
 const light = v => document.documentElement.classList.toggle('light', v);
 try { light(localStorage.bbLight === '1'); } catch {}
 $('#theme').onclick = () => { const v = !document.documentElement.classList.contains('light'); light(v); try { localStorage.bbLight = v ? '1' : '0'; } catch {} };
-$('#out').onclick = async () => { await api('logout', {}); me = null; cart = {}; start(); };
+$('#out').onclick = async () => { await api('logout', {}); me = null; cart = {}; extras = {}; start(); };
 start();

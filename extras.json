@@ -1,0 +1,10 @@
+[
+ {"id":"cheese","name":"Extra cheese","price":10},
+ {"id":"ketchup","name":"Ketchup","price":0},
+ {"id":"mayo","name":"Mayonnaise","price":5},
+ {"id":"mustard","name":"Mustard","price":5},
+ {"id":"tandoori","name":"Tandoori","price":10},
+ {"id":"schezwan","name":"Schezwan","price":10},
+ {"id":"mint","name":"Mint chutney","price":5},
+ {"id":"chilli","name":"Sweet chilli","price":5}
+]

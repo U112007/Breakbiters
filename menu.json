@@ -1,6 +1,6 @@
 [
- {"id":"coffee","name":"Coffee","price":20,"prep":2,"img":"/static/coffee.svg"},
- {"id":"cold","name":"Cold coffee","price":40,"prep":4,"img":"/static/cold.svg"},
- {"id":"maggi","name":"Maggi","price":35,"prep":6,"img":"/static/maggi.svg"},
- {"id":"sandwich","name":"Sandwich","price":45,"prep":5,"img":"/static/sandwich.svg"}
+ {"id": "coffee", "name": "Coffee", "price": 20, "prep": 2, "img": "/static/coffee.svg"},
+ {"id": "cold", "name": "Cold coffee", "price": 40, "prep": 4, "img": "/static/cold.svg"},
+ {"id": "maggi", "name": "Maggi", "price": 35, "prep": 6, "img": "/static/maggi.svg", "extras": true},
+ {"id": "sandwich", "name": "Sandwich", "price": 45, "prep": 5, "img": "/static/sandwich.svg", "extras": true}
 ]

@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS otps(email TEXT PRIMARY KEY, code TEXT, pw TEXT, expi
 CREATE TABLE IF NOT EXISTS locks(k TEXT PRIMARY KEY, fails INT, until REAL);
 CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, email TEXT, status TEXT, total INT,
   pay TEXT, ref TEXT, created REAL, eta REAL, free INT);
+CREATE TABLE IF NOT EXISTS likes(email TEXT, item TEXT, PRIMARY KEY(email,item));
 CREATE TABLE IF NOT EXISTS items(order_id INT, name TEXT, qty INT, price INT);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, at REAL, kind TEXT, email TEXT, ip TEXT, seen INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS requests(email TEXT PRIMARY KEY, by TEXT, at REAL);
@@ -254,7 +255,9 @@ def me():
 # ---------- menu (cached: it rarely changes) ----------
 @lru_cache(maxsize=1)
 def menu():
-    return {m["id"]: m for m in json.loads((ROOT / "menu.json").read_text())}
+    extras = json.loads((ROOT / "extras.json").read_text())
+    return {m["id"]: m | {"extras": extras if m.get("extras") else []}
+            for m in json.loads((ROOT / "menu.json").read_text())}
 
 
 @app.get("/api/menu")
@@ -262,6 +265,30 @@ def get_menu():
     r = jsonify(list(menu().values()))
     r.headers["Cache-Control"] = "public, max-age=300"
     return r
+
+
+# ---------- likes ----------
+def like_counts():
+    return {r["item"]: r["n"] for r in q("SELECT item, COUNT(*) n FROM likes GROUP BY item")}
+
+
+@app.get("/api/likes")
+@need("customer")
+def likes():
+    mine = [r["item"] for r in q("SELECT item FROM likes WHERE email=?", g.user["email"])]
+    return jsonify(counts=like_counts(), mine=mine)
+
+
+@app.post("/api/likes")
+@need("customer")
+def like():
+    d = body()
+    item, on = str(d.get("item", "")), d.get("on") is True
+    if item not in menu():
+        return fail("No such item.", 404)
+    q("INSERT OR IGNORE INTO likes VALUES(?,?)" if on else "DELETE FROM likes WHERE email=? AND item=?",
+      g.user["email"], item)
+    return jsonify(ok=True)
 
 
 # ---------- orders ----------
@@ -300,6 +327,14 @@ def place():
         cart = {k: int(v) for k, v in d["cart"].items() if int(v) > 0}
         mins, pay = int(d["mins"]), d["pay"]
         items = [(menu()[k], n) for k, n in cart.items()]
+        lines = []  # (name, qty, unit price); extra prices always come from the server
+        for k, n in cart.items():
+            m, wanted = menu()[k], set(d.get("extras", {}).get(k, []))
+            picked = [x for x in m["extras"] if x["id"] in wanted]
+            if len(picked) != len(wanted):
+                return fail("Bad order.")
+            name = m["name"] + (f" ({', '.join(x['name'] for x in picked)})" if picked else "")
+            lines.append((name, n, m["price"] + sum(x["price"] for x in picked)))
     except (KeyError, ValueError, TypeError, AttributeError):
         return fail("Bad order.")
     count = sum(cart.values())
@@ -308,7 +343,7 @@ def place():
     ref = str(d.get("ref", ""))
     if pay == "upi" and not (os.getenv("UPI_ID") and re.fullmatch(r"\d{12}", ref)):
         return fail("Enter the 12-digit UPI reference number.")
-    total = sum(m["price"] * n for m, n in items)
+    total = sum(price * n for _, n, price in lines)
     free = bool(d.get("free"))
     eta = now + max(mins, max(m["prep"] for m, _ in items)) * 60
     slot = eta // 300 * 300
@@ -333,7 +368,7 @@ def place():
         status = "Payment check" if pay == "upi" and approval_on() else "Waiting"
         oid = con.execute("INSERT INTO orders(email,status,total,pay,ref,created,eta,free) VALUES(?,?,?,?,?,?,?,?)",
                           (email, status, total, pay, ref, now, eta, int(free))).lastrowid
-        con.executemany("INSERT INTO items VALUES(?,?,?,?)", [(oid, m["name"], n, m["price"]) for m, n in items])
+        con.executemany("INSERT INTO items VALUES(?,?,?,?)", [(oid, *line) for line in lines])
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")
@@ -433,7 +468,7 @@ def staff_action():
     elif act == "delete" and g.role == "modifier":
         q("UPDATE orders SET status='Cancelled' WHERE email=? AND status IN (?,?,?,?)", email, *ACTIVE)
         q("UPDATE orders SET email='deleted account' WHERE email=?", email)
-        for table in ("users", "otps", "requests"):
+        for table in ("users", "otps", "requests", "likes"):
             q(f"DELETE FROM {table} WHERE email=?", email)
     else:
         alert("Tried an action without permission", g.user["email"])
