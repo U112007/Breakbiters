@@ -34,12 +34,13 @@ function skeleton() {
 }
 
 function authScreen(signup = false) {
+  $('.hero').hidden = false;
   const email = el('input', {type: 'email', placeholder: 'you@iiitm.ac.in', required: true, autocomplete: 'email'});
   const pw = el('input', {type: 'password', placeholder: 'Password (8+ characters)', required: true, autocomplete: signup ? 'new-password' : 'current-password'});
   const agree = el('input', {type: 'checkbox', required: true});
   const link = (p, t) => el('a', {href: '/legal/' + p, target: '_blank', textContent: t});
   const form = el('form', {className: 'card form wide'},
-    el('h2', {textContent: signup ? 'Create account' : 'Log in'}), email, pw,
+    el('h2', {textContent: signup ? 'Create account' : 'Log in'}), field('College email', email), field('Password', pw),
     signup && el('label', {}, agree, ' I agree to the ', link('terms', 'Terms and Conditions'), ', ', link('privacy', 'Privacy Policy'), ' and ', link('refund', 'Refund Policy'), '.'),
     el('div', {}, el('button', {textContent: 'Send code to email'})),
     button(signup ? 'I have an account' : 'Create account', () => authScreen(!signup), 'ghost'));
@@ -52,8 +53,8 @@ function authScreen(signup = false) {
 }
 
 function codeScreen() {
-  const code = el('input', {inputMode: 'numeric', maxLength: 6, required: true, placeholder: '6-digit code', autocomplete: 'one-time-code'});
-  const form = el('form', {className: 'card form'}, el('h2', {textContent: 'Check your email'}), code,
+  const code = el('input', {inputMode: 'numeric', maxLength: 6, required: true, autocomplete: 'one-time-code'});
+  const form = el('form', {className: 'card form'}, el('h2', {textContent: 'Check your email'}), field('6-digit code', code),
     el('button', {textContent: 'Verify'}), button('Back', () => authScreen(), 'ghost'));
   form.onsubmit = async e => {
     e.preventDefault();
@@ -181,11 +182,14 @@ function openItem(m, thumb, changed) {
   });
   const sheet = el('dialog', {className: 'sheet', ariaLabel: m.name});
   const close = () => move(big, thumb, () => { sheet.close(); sheet.remove(); });
-  sheet.append(big, el('div', {className: 'row'}, el('h2', {textContent: m.name}), price),
+  const grab = el('div', {className: 'grab'}, el('i'), big);
+  big.draggable = false;
+  sheet.append(grab, el('div', {className: 'row'}, el('h2', {textContent: m.name}), price),
     chips.length ? el('div', {}, el('p', {textContent: 'Add extras and sauces'}), el('div', {className: 'chips'}, chips))
       : el('p', {className: 'mute', textContent: `Ready in about ${m.prep} min.`}),
     button('Done', close));
   sheet.oncancel = e => { e.preventDefault(); close(); };
+  dragToClose(sheet, grab, close);
   draw();
   move(thumb, big, () => { document.body.append(sheet); sheet.showModal(); });
 }
@@ -201,9 +205,14 @@ function menuScreen(likes) {
   const ref = el('input', {placeholder: '12-digit UPI reference number', inputMode: 'numeric', maxLength: 12});
   const upi = el('a', {textContent: 'Open UPI app'});
   const upiBox = el('div', {hidden: true}, el('p', {textContent: `Pay to ${me.upi}, then type the reference number.`}), upi, ref);
-  const free = el('input', {type: 'checkbox'});
+  const free = el('input', {type: 'checkbox', className: 'switch', role: 'switch'});
   const due = () => total() - (free.checked && total() ? Math.min(...menu.filter(m => cart[m.id]).map(m => m.price)) : 0);
+  const tally = el('b'), bar = el('div', {className: 'cartbar glass', hidden: true}, tally,
+    button('Checkout', () => $('#checkout').scrollIntoView({behavior: 'smooth'})));
   const update = () => {
+    const items = Object.values(cart).reduce((a, b) => a + b, 0);
+    bar.hidden = !items;
+    tally.textContent = `${items} item${items === 1 ? '' : 's'} · ₹${due()}`;
     sum.textContent = `To pay: ₹${due()}`;
     upiBox.hidden = pay.value !== 'upi';
     upi.href = `upi://pay?pa=${me.upi}&pn=BreakBiters&am=${due()}&cu=INR`;
@@ -228,10 +237,12 @@ function menuScreen(likes) {
     open.append(img);
     price.textContent = '₹' + unit(m);
     added.textContent = chosen(m).map(x => x.name).join(', ');
-    nodes[m.id] = reveal(el('article', {className: 'card'}, open,
+    nodes[m.id] = reveal(el('article', {className: 'card glass'}, open,
       el('div', {className: 'row'}, el('h3', {textContent: m.name}), price), added,
       el('div', {className: 'row'}, el('span', {className: 'mute', textContent: `${m.prep} min`}), heart(m, likes, rank),
-        el('span', {}, button('−', () => step(-1)), n, ' ', button('+', () => step(1))))));
+        el('span', {className: 'stepper'}, Object.assign(button('−', () => step(-1), 'round'), {ariaLabel: 'One less ' + m.name}), n,
+          Object.assign(button('+', () => step(1), 'round'), {ariaLabel: 'One more ' + m.name})))));
+    nodes[m.id].dataset.name = m.name.toLowerCase();
     grid.append(nodes[m.id]);
   });
   rank();
@@ -244,8 +255,8 @@ function menuScreen(likes) {
     }
     catch (e) { toast(e.message); }
   });
-  main.replaceChildren(grid,
-    reveal(el('div', {className: 'card form'}, el('h2', {textContent: 'Checkout'}), el('p', {textContent: 'I will reach in'}), mins, el('p', {textContent: 'Payment'}), pay, upiBox,
+  main.replaceChildren(searchBox(grid), grid, bar,
+    reveal(el('div', {id: 'checkout', className: 'card form'}, el('h2', {textContent: 'Checkout'}), el('p', {textContent: 'I will reach in'}), mins, el('p', {textContent: 'Payment'}), pay, upiBox,
       el('p', {className: 'mute', textContent: `Tokens: ${me.tokens} of 5`}),
       me.tokens >= 5 && el('label', {}, free, ' Use 5 tokens: cheapest item free'), sum, order)));
   update();
@@ -284,20 +295,19 @@ async function trackScreen(o, skew) {
     if (!r) return;
     if (!r.orders.length) { if (o.status === 'Payment check') toast('Order closed: payment not approved'); return start(); }
     if (o.status === 'Payment check' && r.orders[0].status !== 'Payment check') celebrate('Payment approved. Your order is in.');
+    if (o.status !== r.orders[0].status) toast(`Order #${o.id}: ${r.orders[0].status}`);
     o = r.orders[0];
   }, 1000);
 }
 
 // ---------- admin and modifier ----------
 function paymentsWidget(p) {
-  const label = on => `Manual approval: ${on ? 'ON' : 'OFF'}`;
-  let on = p.approval;
-  const toggle = button(label(on), () => {
-    const was = on;
-    optimistic(() => { on = !was; toggle.textContent = label(on); },
-      () => { on = was; toggle.textContent = label(on); },
-      () => api('payments', {approval: !was}));
-  });
+  const box = el('input', {type: 'checkbox', className: 'switch', role: 'switch', checked: p.approval});
+  box.onchange = () => {
+    const on = box.checked;
+    optimistic(() => {}, () => box.checked = !on, () => api('payments', {approval: on}));
+  };
+  const toggle = el('label', {className: 'line'}, 'Manual approval', box);
   const rows = p.orders.map(o => {
     const row = el('div', {className: 'row'}, el('span', {textContent: `#${o.id} · ${o.email} · ₹${o.total} · ref ${o.ref}`}));
     const decide = ok => optimistic(() => row.hidden = true, () => row.hidden = false, () => api('payments', {id: o.id, ok}));
@@ -374,6 +384,7 @@ async function start() {
   skeleton();
   try {
     me = await api('me');
+    $('.hero').hidden = true;
     $('#out').hidden = false;
     if (me.role === 'customer') {
       const [m, o] = await Promise.all([menu || api('menu'), api('orders')]);
@@ -392,8 +403,8 @@ async function start() {
   $('#loader').hidden = true;
 }
 
-const light = v => document.documentElement.classList.toggle('light', v);
+const light = v => { document.documentElement.classList.toggle('light', v); $('#theme').checked = v; };
 try { light(localStorage.bbLight === '1'); } catch {}
-$('#theme').onclick = () => { const v = !document.documentElement.classList.contains('light'); light(v); try { localStorage.bbLight = v ? '1' : '0'; } catch {} };
-$('#out').onclick = async () => { await api('logout', {}); me = null; cart = {}; extras = {}; start(); };
+$('#theme').onchange = () => { const v = $('#theme').checked; light(v); try { localStorage.bbLight = v ? '1' : '0'; } catch {} };
+$('#out').onclick = async () => { $('#more').hidePopover(); await api('logout', {}); me = null; cart = {}; extras = {}; start(); };
 start();

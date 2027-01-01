@@ -1,13 +1,18 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>BreakBiters</title>
 <link rel="icon" href="/static/logo.svg">
 <link rel="stylesheet" href="/static/style.css">
 <div id="fill"></div>
 <header><a class="brand" href="/"><img src="/static/logo.svg" alt="">BreakBiters</a>
-  <nav><button id="theme" class="ghost">Theme</button><button id="out" class="ghost" hidden>Log out</button></nav></header>
+  <button id="morebtn" class="round ghost" popovertarget="more" aria-label="Menu">•••</button></header>
+<div id="more" popover class="glass">
+  <label class="line">Light mode <input id="theme" type="checkbox" role="switch" class="switch"></label>
+  <a class="line" href="/legal/terms">Terms</a><a class="line" href="/legal/privacy">Privacy</a><a class="line" href="/legal/refund">Refunds</a>
+  <button id="out" class="ghost" hidden>Log out</button>
+</div>
 <section class="hero">
   <div class="words"><h1>Order.<br>Break.<br>Bite.</h1><p>Skip the Nescafe queue.</p></div>
   <canvas id="three" aria-label="3D coffee cup"></canvas>
@@ -19,6 +24,7 @@
 <footer><a href="/legal/terms">Terms</a> <a href="/legal/privacy">Privacy</a> <a href="/legal/refund">Refunds</a></footer>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
 "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script src="/static/motion.js"></script>
 <script src="/static/app.js"></script>
 <script type="module" src="/static/cup.js"></script>
 <script type="module" src="/static/party.js"></script>
