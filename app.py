@@ -390,7 +390,7 @@ def place():
                 return fail("Bad order.")
             name = m["name"] + (f" ({', '.join(x['name'] for x in picked)})" if picked else "")
             lines.append((name, n, m["price"] + sum(x["price"] for x in picked)))
-    except (KeyError, ValueError, TypeError, AttributeError):
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return fail("Bad order.")
     count = sum(cart.values())
     if not 1 <= count <= 8 or not 2 <= mins <= 60 or pay not in ("counter", "upi"):
@@ -504,7 +504,9 @@ def staff_action():
     d = body()
     act, email = d.get("action"), str(d.get("email", ""))
     if act == "seen" and g.role == "modifier":
-        q("UPDATE events SET seen=1 WHERE id<=?", int(d.get("id", 0)))
+        if not isinstance(d.get("id"), int) or not 0 <= d["id"] < 2**62:
+            return fail("Bad request.")
+        q("UPDATE events SET seen=1 WHERE id<=?", d["id"])
         return jsonify(ok=True)
     if not one("SELECT 1 FROM users WHERE email=?", email):
         return fail("No such account.", 404)

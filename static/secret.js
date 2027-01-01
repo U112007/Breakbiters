@@ -34,7 +34,8 @@
   addEventListener('pointercancel', cancel, true);
   addEventListener('contextmenu', e => { if (over(e)) e.preventDefault(); }, true);
   btn.onkeydown = e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); press(); } };
-  btn.onkeyup = e => { if (e.key === ' ' || e.key === 'Enter') release(); };
+  btn.onkeyup = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); release(); } };
+  btn.onclick = e => { if (!e.detail) toggle(); };  // screen readers
   btn.onblur = cancel;
 
   async function reveal() {
