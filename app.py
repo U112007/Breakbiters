@@ -4,6 +4,7 @@ from functools import lru_cache, wraps
 from pathlib import Path
 
 from flask import Flask, g, jsonify, request, send_from_directory, session
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 ROOT = Path(__file__).parent
@@ -17,12 +18,18 @@ DOMAIN = "@iiitm.ac.in"
 SLOT_CAP, FREE_AT = 20, 5
 ACTIVE = ("Payment check", "Waiting", "Accepted", "Ready")
 DB = os.getenv("DB_PATH", str(ROOT / "breakbiters.db"))
+PG_URL = os.getenv("DATABASE_URL", "")  # Supabase; empty means the local SQLite file
+ON_VERCEL = bool(os.getenv("VERCEL"))
+if ON_VERCEL and not (PG_URL and os.getenv("SECRET_KEY")):
+    raise RuntimeError("Set DATABASE_URL and SECRET_KEY in Vercel.")
 
 app = Flask(__name__, static_folder="static")
 key = os.getenv("SECRET_KEY", "")
 app.secret_key = key if key and not key.startswith("change") else secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_HTTPONLY=True,
-                  SESSION_COOKIE_SECURE=os.getenv("HTTPS") == "1", MAX_CONTENT_LENGTH=20_000)
+                  SESSION_COOKIE_SECURE=ON_VERCEL or os.getenv("HTTPS") == "1", MAX_CONTENT_LENGTH=20_000)
+if ON_VERCEL:  # read the visitor's real address, not Vercel's proxy
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY, pw TEXT, blocked INT DEFAULT 0,
@@ -45,14 +52,47 @@ CREATE INDEX IF NOT EXISTS i_events_seen ON events(seen);
 """
 
 
+class Postgres:
+    """Gives psycopg the same few calls the app makes on sqlite3."""
+    def __init__(self):
+        import psycopg
+        from psycopg.rows import dict_row
+        # prepare_threshold=None: Supabase's transaction pooler has no prepared statements
+        self.con = psycopg.connect(PG_URL, autocommit=True, row_factory=dict_row, prepare_threshold=None)
+
+    def execute(self, sql, args=()):
+        return self.con.execute(sql.replace("?", "%s"), args or None)
+
+    def executemany(self, sql, rows):
+        self.con.cursor().executemany(sql.replace("?", "%s"), rows)
+
+    def close(self):
+        self.con.close()
+
+
 def connect():
+    if PG_URL:
+        return Postgres()
     con = sqlite3.connect(DB, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
     return con
 
 
-with connect() as c:
-    c.executescript(SCHEMA)
+def setup():
+    con = connect()
+    if not PG_URL:
+        con.executescript(SCHEMA)
+    elif not con.execute("SELECT to_regclass('public.settings') AS t").fetchone()["t"]:
+        sql = SCHEMA.replace("INTEGER PRIMARY KEY", "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
+        sql = sql.replace(" REAL", " DOUBLE PRECISION")  # Postgres REAL is too coarse for timestamps
+        # Row level security blocks Supabase's public API; this server connects as the owner.
+        for table in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA):
+            sql += f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;"
+        con.execute(sql)
+    con.close()
+
+
+setup()
 
 
 def db():
@@ -68,7 +108,8 @@ def close(_):
 
 
 def q(sql, *args):
-    return db().execute(sql, args).fetchall()
+    cur = db().execute(sql, args)
+    return cur.fetchall() if cur.description else []
 
 
 def one(sql, *args):
@@ -147,7 +188,7 @@ def body():
     return data if isinstance(data, dict) else {}
 
 
-# ---------- email (sent in the background so no screen freezes) ----------
+# ---------- email ----------
 def send_mail(to, subject, text):
     user, pw = os.getenv("SMTP_USER", ""), "".join(os.getenv("SMTP_PASSWORD", "").split())
     if os.getenv("DEMO") == "1":
@@ -166,7 +207,10 @@ def send_mail(to, subject, text):
         except (smtplib.SMTPException, OSError) as e:
             print("EMAIL ERROR:", e, flush=True)
 
-    threading.Thread(target=work, daemon=True).start()
+    if ON_VERCEL:  # a background thread can be frozen once the reply is sent
+        work()
+    else:
+        threading.Thread(target=work, daemon=True).start()
 
 
 # ---------- sign up and log in: password first, then a code by email ----------
@@ -180,7 +224,8 @@ def start_code(email, pw_hash, send=True, subject="BreakBiters code"):
     if old and now - old["sent"] < 60:
         return fail("Wait 1 minute before asking for a new code.", 429)
     code = f"{secrets.randbelow(10**6):06d}"
-    q("INSERT OR REPLACE INTO otps VALUES(?,?,?,?,?,0)", email, digest(code), pw_hash, now + 300, now)
+    q("""INSERT INTO otps VALUES(?,?,?,?,?,0) ON CONFLICT(email) DO UPDATE SET
+         code=excluded.code, pw=excluded.pw, expires=excluded.expires, sent=excluded.sent, tries=0""", email, digest(code), pw_hash, now + 300, now)
     if send:
         send_mail(email, subject, f"Your code is {code}. It is valid for 5 minutes.")
     session["pending"] = email
@@ -215,7 +260,7 @@ def login():
     if not u or not check_password_hash(u["pw"], pw):
         fails = (lock["fails"] if lock else 0) + 1
         until = now + 15 * 60 * 2 ** min(fails // 5 - 1, 6) if fails % 5 == 0 else 0
-        q("INSERT OR REPLACE INTO locks VALUES(?,?,?)", k, fails, until)
+        q("INSERT INTO locks VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET fails=excluded.fails, until=excluded.until", k, fails, until)
         if until:
             alert("Locked: repeated wrong password", email)
         if role_of(email) != "customer":
@@ -287,7 +332,7 @@ def verify():
         session["reset"] = (email, stamp(u["pw"]), time.time() + 600)
         return jsonify(ok=True, reset=True)
     if o["pw"]:
-        q("INSERT OR IGNORE INTO users(email,pw,accepted) VALUES(?,?,?)", email, o["pw"], time.time())
+        q("INSERT INTO users(email,pw,accepted) VALUES(?,?,?) ON CONFLICT DO NOTHING", email, o["pw"], time.time())
     q("DELETE FROM otps WHERE email=?", email)
     session.clear()
     session["email"] = email
@@ -341,7 +386,7 @@ def like():
     item, on = str(d.get("item", "")), d.get("on") is True
     if item not in menu():
         return fail("No such item.", 404)
-    q("INSERT OR IGNORE INTO likes VALUES(?,?)" if on else "DELETE FROM likes WHERE email=? AND item=?",
+    q("INSERT INTO likes VALUES(?,?) ON CONFLICT DO NOTHING" if on else "DELETE FROM likes WHERE email=? AND item=?",
       g.user["email"], item)
     return jsonify(ok=True)
 
@@ -403,8 +448,11 @@ def place():
     eta = now + max(mins, max(m["prep"] for m, _ in items)) * 60
     slot = eta // 300 * 300
     con = db()
-    con.execute("BEGIN IMMEDIATE")  # stops two people taking the last place
+    # one order at a time, so two people cannot take the last place
+    con.execute("BEGIN" if PG_URL else "BEGIN IMMEDIATE")
     try:
+        if PG_URL:
+            con.execute("SELECT pg_advisory_xact_lock(1)")
         u = one("SELECT tokens,noshows FROM users WHERE email=?", email)
         used = one("""SELECT COALESCE(SUM(i.qty),0) n FROM orders o JOIN items i ON i.order_id=o.id
                       WHERE o.eta>=? AND o.eta<? AND o.status NOT IN ('Cancelled','Rejected')""",
@@ -421,8 +469,8 @@ def place():
             total -= min(m["price"] for m, _ in items)
             q("UPDATE users SET tokens=tokens-? WHERE email=?", FREE_AT, email)
         status = "Payment check" if pay == "upi" and approval_on() else "Waiting"
-        oid = con.execute("INSERT INTO orders(email,status,total,pay,ref,created,eta,free) VALUES(?,?,?,?,?,?,?,?)",
-                          (email, status, total, pay, ref, now, eta, int(free))).lastrowid
+        oid = con.execute("INSERT INTO orders(email,status,total,pay,ref,created,eta,free) VALUES(?,?,?,?,?,?,?,?) RETURNING id",
+                          (email, status, total, pay, ref, now, eta, int(free))).fetchone()["id"]
         con.executemany("INSERT INTO items VALUES(?,?,?,?)", [(oid, *line) for line in lines])
         con.execute("COMMIT")
     except Exception:
@@ -471,7 +519,7 @@ def payments():
 def payments_action():
     d = body()
     if isinstance(d.get("approval"), bool):
-        q("INSERT OR REPLACE INTO settings VALUES('approval',?)", "1" if d["approval"] else "0")
+        q("INSERT INTO settings VALUES('approval',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", "1" if d["approval"] else "0")
         return jsonify(ok=True)
     oid, ok = d.get("id"), d.get("ok")
     if not isinstance(oid, int) or not isinstance(ok, bool):
@@ -514,7 +562,7 @@ def staff_action():
     if act == "block":
         q("UPDATE users SET blocked=1 WHERE email=?", email)
     elif act == "ask" and g.role == "admin":
-        q("INSERT OR REPLACE INTO requests VALUES(?,?,?)", email, g.user["email"], time.time())
+        q("INSERT INTO requests VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET by=excluded.by, at=excluded.at", email, g.user["email"], time.time())
         alert("Admin asks to unblock", email)
     elif act == "unblock" and g.role == "modifier":
         q("UPDATE users SET blocked=0, noshows=0 WHERE email=?", email)
