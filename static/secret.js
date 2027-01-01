@@ -49,7 +49,8 @@
     box.onclose = () => { scene?.stop(); box.remove(); open = false; };
     close.onclick = () => box.close();
     box.onpointerdown = peek;
-    box.append(close);
+    const hint = Object.assign(document.createElement('p'), {textContent: 'Tap, then turn your phone. Or drag.'});
+    box.append(close, hint);
     document.body.append(box);
     box.showModal();
     close.blur();
