@@ -6,10 +6,12 @@
 <link rel="icon" href="/static/logo.svg">
 <link rel="stylesheet" href="/static/style.css">
 <div id="fill"></div>
-<header><a class="brand" href="/"><img src="/static/logo.svg" alt="">BreakBiters</a>
-  <button id="morebtn" class="round ghost" popovertarget="more" aria-label="Menu">•••</button></header>
+<header><div id="find"></div><a class="brand" href="/"><img src="/static/logo.svg" alt="">BreakBiters</a>
+  <button id="morebtn" class="round ghost" popovertarget="more" aria-label="Menu">•••</button>
+  <button id="themebtn" type="button" class="round ghost" aria-label="Light theme" aria-pressed="false">
+    <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.500 4a8.500 8.500 0 1 0 10.500 10.500z"/></svg>
+    <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.500"/><path d="M12 2v2.500M12 19.500V22M2 12h2.500M19.500 12H22M4.900 4.900l1.800 1.800M17.300 17.300l1.800 1.800M19.100 4.900l-1.800 1.800M6.700 17.300l-1.800 1.800"/></svg></button></header>
 <div id="more" popover class="glass">
-  <label class="line">Light mode <input id="theme" type="checkbox" role="switch" class="switch"></label>
   <a class="line" href="/legal/terms">Terms</a><a class="line" href="/legal/privacy">Privacy</a><a class="line" href="/legal/refund">Refunds</a>
   <button id="out" class="ghost" hidden>Log out</button>
 </div>
@@ -26,6 +28,7 @@
 "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
 <script src="/static/motion.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/secret.js"></script>
 <script type="module" src="/static/cup.js"></script>
 <script type="module" src="/static/party.js"></script>
 </html>
