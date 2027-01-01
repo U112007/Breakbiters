@@ -33,35 +33,102 @@ function skeleton() {
   main.replaceChildren(el('div', {className: 'grid'}, el('div', {className: 'gap'}), [1, 2, 3].map(() => el('div', {className: 'skel'}))));
 }
 
+const ART = {
+  mail: '<svg class="env" viewBox="0 0 120 90" aria-hidden="true"><rect x="10" y="12" width="100" height="70" rx="8" fill="#6a4fe0"/><path d="M12 16l48 38 48-38" fill="none" stroke="#a996ff" stroke-width="5" stroke-linejoin="round"/><circle cx="60" cy="52" r="13" fill="#fff"/><path d="M55 47h9v8a4.5 4.5 0 0 1-9 0zM64 49h3a2.5 2.5 0 0 1 0 5h-3" fill="none" stroke="#6a4fe0" stroke-width="2.5"/></svg>',
+  petals: '<svg class="petals" viewBox="-100 -100 200 200" aria-hidden="true">' + [0, 1, 2, 3, 4, 5].map(i =>
+    `<g transform="rotate(${i * 60})"><ellipse style="animation-delay:${i * -.2}s" cy="-58" rx="22" ry="31" fill="hsl(${255 + i * 9} 75% ${58 + i}%)"/></g>`).join('') + '</svg>',
+  tick: '<svg class="tick" viewBox="0 0 60 60" aria-hidden="true"><circle cx="30" cy="30" r="28" fill="#6a4fe0"/><path d="M17 31l9 9 18-19" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/></svg>',
+};
+const art = name => { const d = el('div'); d.innerHTML = ART[name]; return d.firstChild; };  // fixed drawings only
+const panel = (...kids) => el('div', {className: 'auth'}, ...kids);
+const show = node => { $('.hero').hidden = true; main.replaceChildren(node); };
+const emailBox = () => el('input', {type: 'email', placeholder: 'you@iiitm.ac.in', ariaLabel: 'College email', required: true, autocomplete: 'email'});
+const pwBox = (label, autocomplete) => el('input', {type: 'password', placeholder: label, ariaLabel: label, required: true, autocomplete});
+
+// a form that cannot be sent twice and shows the server's message if it fails
+function authForm(onsend, ...kids) {
+  const f = el('form', {}, ...kids);
+  let busy = false;
+  f.onsubmit = async e => {
+    e.preventDefault();
+    if (busy) return;
+    busy = true;
+    const note = f.querySelector('.error');
+    try { await onsend(); } catch (err) { note ? note.textContent = err.message : toast(err.message); }
+    busy = false;
+  };
+  return f;
+}
+
 function authScreen(signup = false) {
-  $('.hero').hidden = false;
-  const email = el('input', {type: 'email', placeholder: 'you@iiitm.ac.in', required: true, autocomplete: 'email'});
-  const pw = el('input', {type: 'password', placeholder: 'Password (8+ characters)', required: true, autocomplete: signup ? 'new-password' : 'current-password'});
+  const email = emailBox();
+  const pw = pwBox('Password', signup ? 'new-password' : 'current-password');
   const agree = el('input', {type: 'checkbox', required: true});
   const link = (p, t) => el('a', {href: '/legal/' + p, target: '_blank', textContent: t});
-  const form = el('form', {className: 'card form wide'},
-    el('h2', {textContent: signup ? 'Create account' : 'Log in'}), field('College email', email), field('Password', pw),
+  show(panel(authForm(async () => {
+    await api(signup ? 'signup' : 'login', {email: email.value, password: pw.value, agree: agree.checked});
+    codeScreen();
+  },
+    art('mail'), el('h2', {textContent: signup ? 'Create account' : 'Welcome back'}),
+    el('p', {textContent: signup ? 'Use your college email' : 'Log in to skip the queue'}),
+    el('div', {className: 'group'}, email, pw),
     signup && el('label', {}, agree, ' I agree to the ', link('terms', 'Terms and Conditions'), ', ', link('privacy', 'Privacy Policy'), ' and ', link('refund', 'Refund Policy'), '.'),
-    el('div', {}, el('button', {textContent: 'Send code to email'})),
-    button(signup ? 'I have an account' : 'Create account', () => authScreen(!signup), 'ghost'));
-  form.onsubmit = async e => {
-    e.preventDefault();
-    try { await api(signup ? 'signup' : 'login', {email: email.value, password: pw.value, agree: agree.checked}); codeScreen(); }
-    catch (err) { toast(err.message); }
-  };
-  main.replaceChildren(form);
+    el('button', {textContent: 'Send code', className: 'go'}),
+    !signup && button('Forgot password?', () => forgotSheet(email.value), 'plain link'),
+    button(signup ? 'I have an account' : 'Create account', () => authScreen(!signup), 'plain link'))));
+}
+
+function forgotSheet(prefill) {
+  const email = emailBox();
+  email.value = prefill;
+  const sheet = el('dialog', {className: 'sheet auth', ariaLabel: 'Reset password'});
+  const close = () => { sheet.close(); sheet.remove(); };
+  const grab = el('div', {className: 'grab'}, el('i'));
+  sheet.append(grab, authForm(async () => { await api('forgot', {email: email.value}); close(); codeScreen(); },
+    el('h2', {textContent: 'Forgot password?'}), el('p', {textContent: "We'll email you a 6-digit code."}),
+    el('div', {className: 'group'}, email), el('p', {className: 'error', role: 'alert'}), el('button', {textContent: 'Send reset code', className: 'go'}),
+    button('Cancel', close, 'plain link')));
+  sheet.oncancel = e => { e.preventDefault(); close(); };
+  dragToClose(sheet, grab, close);
+  document.body.append(sheet);
+  sheet.showModal();
 }
 
 function codeScreen() {
-  const code = el('input', {inputMode: 'numeric', maxLength: 6, required: true, autocomplete: 'one-time-code'});
-  const form = el('form', {className: 'card form'}, el('h2', {textContent: 'Check your email'}), field('6-digit code', code),
-    el('button', {textContent: 'Verify'}), button('Back', () => authScreen(), 'ghost'));
-  form.onsubmit = async e => {
-    e.preventDefault();
-    try { await api('verify', {code: code.value}); start(); } catch (err) { toast(err.message); }
+  const cells = [0, 1, 2, 3, 4, 5].map(() => el('b'));
+  const code = el('input', {inputMode: 'numeric', maxLength: 6, ariaLabel: '6-digit code', autocomplete: 'one-time-code', className: 'code'});
+  const screen = panel(button('← Back', () => authScreen(), 'plain link back'), art('mail'),
+    el('h2', {textContent: 'Check your email'}), el('p', {textContent: 'Enter the 6-digit code'}),
+    el('div', {className: 'cells'}, cells, code));
+  const draw = () => cells.forEach((c, i) => { const d = code.value[i] || ''; c.textContent = d; c.className = d ? 'on' : ''; });
+  code.oninput = async () => {
+    code.value = code.value.replace(/\D/g, '').slice(0, 6);
+    draw();
+    if (code.value.length < 6) return;
+    show(panel(art('mail'), el('h2', {textContent: 'Checking your code', role: 'status'}), art('petals')));
+    const wait = new Promise(r => setTimeout(r, 900));  // long enough to see, not to annoy
+    try {
+      const r = await api('verify', {code: code.value});
+      await wait;
+      r.reset ? passwordScreen() : start();
+    } catch (e) { await wait; code.value = ''; draw(); show(screen); code.focus(); toast(e.message); }
   };
-  main.replaceChildren(form);
+  show(screen);
   code.focus();
+}
+
+function passwordScreen() {
+  const one = pwBox('New password', 'new-password'), two = pwBox('Repeat password', 'new-password');
+  one.minLength = 8;
+  const error = el('p', {className: 'error', role: 'alert'});
+  show(panel(authForm(async () => {
+    error.textContent = one.value === two.value ? '' : 'Passwords do not match.';
+    if (error.textContent) return;
+    await api('reset', {password: one.value});
+    show(panel(art('tick'), el('h2', {textContent: 'Password changed'}), el('p', {textContent: 'Log in with your new password.'}),
+      button('Log in', () => authScreen(), 'go')));
+  }, art('mail'), el('h2', {textContent: 'New password'}), el('p', {textContent: 'At least 8 characters'}),
+    el('div', {className: 'group'}, one, two), error, el('button', {textContent: 'Save password', className: 'go'}))));
 }
 
 // ---------- customer ----------

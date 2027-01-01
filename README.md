@@ -22,3 +22,6 @@ Edit menu.json, put photos in static/, restart. The menu is cached.
 - UPI payments are NOT verified automatically. With Manual approval ON, the Modifier checks the money
   and presses Complete transaction. With it OFF, the Admin must check the reference before accepting.
 - Use a real server such as gunicorn or waitress, with one process.
+
+## Test
+    python3 test_auth.py && node test_motion.js

@@ -120,12 +120,17 @@ def headers(r):
     return r
 
 
+def stamp(pw_hash):
+    """Changes when the password does, so older logins stop working."""
+    return hashlib.sha256(pw_hash.encode()).hexdigest()[:16]
+
+
 def need(*roles):
     def wrap(fn):
         @wraps(fn)
         def inner(*a, **kw):
             u = one("SELECT * FROM users WHERE email=?", session.get("email"))
-            if not u or u["blocked"]:
+            if not u or u["blocked"] or session.get("v") != stamp(u["pw"]):
                 session.pop("email", None)
                 return fail("Please log in.", 401)
             if roles and role_of(u["email"]) not in roles:
@@ -169,14 +174,15 @@ def digest(code):
     return hashlib.sha256(code.encode()).hexdigest()
 
 
-def start_code(email, pw_hash):
+def start_code(email, pw_hash, send=True, subject="BreakBiters code"):
     now = time.time()
     old = one("SELECT sent FROM otps WHERE email=?", email)
     if old and now - old["sent"] < 60:
         return fail("Wait 1 minute before asking for a new code.", 429)
     code = f"{secrets.randbelow(10**6):06d}"
     q("INSERT OR REPLACE INTO otps VALUES(?,?,?,?,?,0)", email, digest(code), pw_hash, now + 300, now)
-    send_mail(email, "BreakBiters code", f"Your code is {code}. It is valid for 5 minutes.")
+    if send:
+        send_mail(email, subject, f"Your code is {code}. It is valid for 5 minutes.")
     session["pending"] = email
     return jsonify(ok=True)
 
@@ -221,22 +227,71 @@ def login():
     return start_code(email, None)
 
 
+# ---------- forgot password: email a code, then choose a new password ----------
+RESETS_PER_DAY = 5  # caps code guessing, since no password is needed to ask
+
+
+@app.post("/api/forgot")
+def forgot():
+    email, now = str(body().get("email", "")).strip().lower(), time.time()
+    if not re.fullmatch(r"[a-z0-9._+-]+@[a-z0-9.-]+", email) or len(email) > 80:
+        return fail("Enter your email.")
+    k = f"reset|{email}"
+    used = one("SELECT * FROM locks WHERE k=?", k)
+    if used and now >= used["until"]:
+        used = None
+    if used and used["fails"] >= RESETS_PER_DAY:
+        return fail("Too many reset codes today. Try tomorrow.", 429)
+    # unknown emails get the same answer, so nobody can check who has an account
+    r = start_code(email, "reset", send=bool(one("SELECT 1 FROM users WHERE email=?", email)),
+                   subject="BreakBiters password reset")
+    if not isinstance(r, tuple):  # a code was made
+        q("DELETE FROM locks WHERE k=?", k)
+        q("INSERT INTO locks VALUES(?,?,?)", k, (used["fails"] if used else 0) + 1,
+          used["until"] if used else now + 86400)
+    return r
+
+
+@app.post("/api/reset")
+def reset():
+    email, old, until = session.get("reset") or ("", "", 0)
+    pw = str(body().get("password", ""))
+    u = one("SELECT * FROM users WHERE email=?", email)
+    if not u or time.time() > until or stamp(u["pw"]) != old:
+        return fail("Reset expired. Start again.")
+    if not 8 <= len(pw) <= 128:
+        return fail("Password needs 8 or more characters.")
+    q("UPDATE users SET pw=? WHERE email=?", generate_password_hash(pw), email)
+    q("DELETE FROM locks WHERE substr(k,1,?)=?", len(email) + 1, email + "|")
+    session.clear()
+    return jsonify(ok=True)
+
+
 @app.post("/api/verify")
 def verify():
     email, code = session.get("pending"), str(body().get("code", ""))
     o = one("SELECT * FROM otps WHERE email=?", email)
-    if not o or time.time() > o["expires"] or o["tries"] >= 5:
+    if not o or time.time() > o["expires"] or not q(
+            "UPDATE otps SET tries=tries+1 WHERE email=? AND tries<5 RETURNING tries", email):
         return fail("Code expired. Start again.")
     if not hmac.compare_digest(o["code"], digest(code)):
-        q("UPDATE otps SET tries=tries+1 WHERE email=?", email)
         if o["tries"] == 4:
             alert("5 wrong email codes", email)
         return fail("Wrong code.")
+    if o["pw"] == "reset":  # proves the email only: no login until the password is changed
+        u = one("SELECT pw FROM users WHERE email=?", email)
+        q("DELETE FROM otps WHERE email=?", email)
+        if not u:
+            return fail("Code expired. Start again.")
+        session.clear()
+        session["reset"] = (email, stamp(u["pw"]), time.time() + 600)
+        return jsonify(ok=True, reset=True)
     if o["pw"]:
         q("INSERT OR IGNORE INTO users(email,pw,accepted) VALUES(?,?,?)", email, o["pw"], time.time())
     q("DELETE FROM otps WHERE email=?", email)
     session.clear()
     session["email"] = email
+    session["v"] = stamp(one("SELECT pw FROM users WHERE email=?", email)["pw"])
     return jsonify(ok=True)
 
 
