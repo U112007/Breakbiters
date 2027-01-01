@@ -30,6 +30,7 @@ addEventListener('scroll', () => document.querySelectorAll('[data-speed]').forEa
 
 function skeleton() {
   $('#loader').hidden = false;
+  $('#find').replaceChildren();
   main.replaceChildren(el('div', {className: 'grid'}, el('div', {className: 'gap'}), [1, 2, 3].map(() => el('div', {className: 'skel'}))));
 }
 
@@ -41,7 +42,7 @@ const ART = {
 };
 const art = name => { const d = el('div'); d.innerHTML = ART[name]; return d.firstChild; };  // fixed drawings only
 const panel = (...kids) => el('div', {className: 'auth'}, ...kids);
-const show = node => { $('.hero').hidden = true; main.replaceChildren(node); };
+const show = node => { $('.hero').hidden = true; $('#find').replaceChildren(); main.replaceChildren(node); };
 const emailBox = () => el('input', {type: 'email', placeholder: 'you@iiitm.ac.in', ariaLabel: 'College email', required: true, autocomplete: 'email'});
 const pwBox = (label, autocomplete) => el('input', {type: 'password', placeholder: label, ariaLabel: label, required: true, autocomplete});
 
@@ -322,7 +323,8 @@ function menuScreen(likes) {
     }
     catch (e) { toast(e.message); }
   });
-  main.replaceChildren(searchBox(grid), grid, bar,
+  $('#find').replaceChildren(searchBox(grid));
+  main.replaceChildren(grid, bar,
     reveal(el('div', {id: 'checkout', className: 'card form'}, el('h2', {textContent: 'Checkout'}), el('p', {textContent: 'I will reach in'}), mins, el('p', {textContent: 'Payment'}), pay, upiBox,
       el('p', {className: 'mute', textContent: `Tokens: ${me.tokens} of 5`}),
       me.tokens >= 5 && el('label', {}, free, ' Use 5 tokens: cheapest item free'), sum, order)));
@@ -470,8 +472,5 @@ async function start() {
   $('#loader').hidden = true;
 }
 
-const light = v => { document.documentElement.classList.toggle('light', v); $('#theme').checked = v; };
-try { light(localStorage.bbLight === '1'); } catch {}
-$('#theme').onchange = () => { const v = $('#theme').checked; light(v); try { localStorage.bbLight = v ? '1' : '0'; } catch {} };
 $('#out').onclick = async () => { $('#more').hidePopover(); await api('logout', {}); me = null; cart = {}; extras = {}; start(); };
 start();

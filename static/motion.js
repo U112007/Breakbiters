@@ -37,7 +37,7 @@ function searchBox(grid) {
   open.onclick = () => {
     const on = box.classList.toggle('open');
     input.tabIndex = on ? 0 : -1;
-    on ? input.focus() : (input.value = '', filter());
+    on ? (scrollTo(0, 0), input.focus()) : (input.value = '', filter());
   };
   input.oninput = filter;
   box.append(open, input);
