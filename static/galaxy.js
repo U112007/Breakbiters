@@ -147,14 +147,14 @@ function boulders(material) {
   return group;
 }
 
-// snow ranges: low valley in the middle, higher walls at both sides
+// snow ranges all around: a low valley ahead and behind, higher walls at the sides
 function ranges() {
-  const geometry = new THREE.PlaneGeometry(150, 75, 300, 150).rotateX(-Math.PI / 2).translate(0, 0, -52);
+  const geometry = new THREE.PlaneGeometry(180, 180, 360, 360).rotateX(-Math.PI / 2);
   const p = geometry.attributes.position;
   for (let i = 0; i < p.count; i++) {
     const x = p.getX(i), z = p.getZ(i);
     const wall = .34 + .66 * smoothstep(Math.abs(x), 3, 17);
-    p.setY(i, -9 + Math.max(0, ridged(x * .075, z * .075, 3.1, 6) - .28) * 27 * wall * (x > 0 ? 1.12 : .96) * smoothstep(-z, 14, 30));
+    p.setY(i, -9 + Math.max(0, ridged(x * .075, z * .075, 3.1, 6) - .28) * 27 * wall * (x > 0 ? 1.12 : .96) * smoothstep(Math.hypot(x, z), 16, 32));
   }
   geometry.computeVertexNormals();
   paint(geometry, 0x17152c, 0xd5c4ee, .35, .9);
@@ -206,6 +206,46 @@ function hiker() {
   return group;
 }
 
+// star shower: streaks all round the sky, each with a bright head and a fading tail
+function shower(count = 110) {
+  const geometry = new THREE.BufferGeometry();
+  const positions = new Float32Array(count * 6), colours = new Float32Array(count * 6);
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(colours, 3));
+  const mesh = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false}));
+  mesh.frustumCulled = false;
+  const down = new THREE.Vector3(0, -1, 0), head = new THREE.Vector3(), tail = new THREE.Vector3(), fall = new THREE.Vector3();
+  const stars = Array.from({length: count}, () => {
+    const a = Math.random() * Math.PI * 2, y = .12 + Math.random() * .75, r = Math.sqrt(1 - y * y);
+    const from = new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r);
+    const side = new THREE.Vector3().crossVectors(from, down).normalize();
+    // all fall the same slanting way, like one shower
+    const way = down.clone().addScaledVector(from, -from.dot(down)).normalize().addScaledVector(side, .6).normalize();
+    return {from, way, every: 1.6 + Math.random() * 3.5, start: Math.random() * 5, life: .6 + Math.random() * .6, size: .5 + Math.random()};
+  });
+  return {mesh, update(t) {
+    stars.forEach((s, i) => {
+      const m = ((t + s.start) % s.every) / s.life;
+      const glow = m < 1 ? Math.sin(Math.PI * m) * s.size : 0;
+      fall.copy(s.way).multiplyScalar(m * .3);
+      head.copy(s.from).add(fall).normalize().multiplyScalar(300);
+      tail.copy(s.from).add(fall).addScaledVector(s.way, -.07 * s.size).normalize().multiplyScalar(300);
+      positions.set([head.x, head.y, head.z, tail.x, tail.y, tail.z], i * 6);
+      colours.set([glow * 1.3, glow * 1.4, glow * 1.8, 0, 0, 0], i * 6);
+    });
+    geometry.attributes.position.needsUpdate = geometry.attributes.color.needsUpdate = true;
+  }};
+}
+
+// where the back of the phone points: compass turn and up/down tilt, in radians
+function pointing({alpha, beta, gamma}) {
+  const [a, b, g] = [alpha, beta, gamma].map(THREE.MathUtils.degToRad);
+  const x = -(Math.cos(a) * Math.sin(g) + Math.sin(a) * Math.sin(b) * Math.cos(g));
+  const y = -(Math.sin(a) * Math.sin(g) - Math.cos(a) * Math.sin(b) * Math.cos(g));
+  const z = -(Math.cos(b) * Math.cos(g));
+  return {turn: Math.atan2(x, y), tilt: Math.asin(THREE.MathUtils.clamp(z, -1, 1))};
+}
+
 export function openGalaxy() {
   const canvas = document.createElement('canvas');
   canvas.setAttribute('role', 'img');
@@ -228,12 +268,15 @@ export function openGalaxy() {
   const [normalMap, roughnessMap] = rockMaps();
   const stone = new THREE.MeshStandardMaterial({vertexColors: true, normalMap, roughnessMap, normalScale: new THREE.Vector2(1.3, 1.3), metalness: .08, flatShading: true});
   const time = heavens.uniforms.time;
-  scene.add(heavens.mesh, peak(stone), boulders(stone), ranges(), hiker(),
+  const meteors = shower();
+  const haze = new THREE.Group();  // turns with you, so the flat mist is never seen edge-on
+  haze.add(
     mist(time, 0, -2.6, -24, 90, 9, 0xd79ac2, .85, 1),
     mist(time, -9, -1.8, -9, 18, 5.5, 0x9a86b8, .8, 4),
     mist(time, 9, -2.2, -8, 17, 5, 0x6f668f, .75, 7),
     mist(time, -2.6, -2, 2.6, 9, 3.6, 0x4a4c6c, .7, 11),
     mist(time, 1.5, -3.6, 5.5, 14, 5, 0x0c0d17, .97, 15));
+  scene.add(heavens.mesh, peak(stone), boulders(stone), ranges(), hiker(), haze, meteors.mesh);
 
   const light = (colour, strength, x, y, z) => {
     const l = new THREE.DirectionalLight(colour, strength);
@@ -244,11 +287,6 @@ export function openGalaxy() {
   light(0xff9ac0, 2.2, -7, 3, -9);  // pink horizon from behind
   light(0xc77ad8, 1.1, 9, 4, -6);
   light(0x8fa4d8, 1.15, -4, 9, 8);  // starlight
-
-  const meteor = new THREE.Mesh(new THREE.PlaneGeometry(9, .09),
-    new THREE.MeshBasicMaterial({color: 0xdfe8ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false}));
-  meteor.rotation.z = -.5;
-  scene.add(meteor);
 
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
@@ -268,17 +306,44 @@ export function openGalaxy() {
   };
 
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const axis = new THREE.Vector3(0, .55, -.84).normalize(), turn = new THREE.Matrix4();
+  const axis = new THREE.Vector3(0, .55, -.84).normalize(), roll = new THREE.Matrix4();
+  const want = {turn: 0, tilt: 0}, view = {turn: 0, tilt: 0};
+  const look = (turn, tilt) => {
+    want.turn += turn;
+    want.tilt = THREE.MathUtils.clamp(want.tilt + tilt, -.25, .8);
+  };
+
+  let last;
+  const sense = e => {
+    if (e.alpha === null) return;
+    const now = pointing(e);
+    if (Math.abs(now.tilt) > 1.25) { last = null; return; }  // phone flat: compass turn means nothing
+    if (last) look(-Math.atan2(Math.sin(now.turn - last.turn), Math.cos(now.turn - last.turn)), now.tilt - last.tilt);
+    last = now;
+  };
+  let finger;
+  canvas.style.touchAction = 'none';
+  canvas.onpointerdown = e => { finger = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); };
+  canvas.onpointermove = e => {
+    if (!finger) return;
+    look((finger[0] - e.clientX) / canvas.clientWidth * 3.5, (e.clientY - finger[1]) / canvas.clientHeight * 1.5);
+    finger = [e.clientX, e.clientY];
+  };
+  canvas.onpointerup = canvas.onpointercancel = () => finger = null;
+  // iPhone hands out motion data only after a tap
+  canvas.onclick = () => window.DeviceOrientationEvent?.requestPermission?.().catch(() => {});
+
   const frame = ms => {
     const t = still ? 0 : ms / 1000;
     time.value = t;
-    heavens.uniforms.roll.value.setFromMatrix4(turn.makeRotationAxis(axis, t * .016));
-    camera.position.set(eye.x + Math.sin(t * .13) * .9, eye.y + Math.sin(t * .21) * .18, eye.z + Math.cos(t * .17) * .5);
-    camera.lookAt(aim);
-    const m = (t % 7) / 1.1;  // one shooting star every seven seconds
-    meteor.visible = !still && m < 1;
-    meteor.position.set(-42 + m * 34, 50 - m * 18, -110);
-    meteor.material.opacity = Math.sin(Math.PI * Math.min(m, 1));
+    heavens.uniforms.roll.value.setFromMatrix4(roll.makeRotationAxis(axis, t * .016));
+    view.turn += (want.turn - view.turn) * .15;
+    view.tilt += (want.tilt - view.tilt) * .15;
+    const angle = view.turn + Math.sin(t * .13) * .06, far = eye.z + Math.cos(t * .17) * .5;
+    camera.position.set(Math.sin(angle) * far, eye.y + Math.sin(t * .21) * .18, Math.cos(angle) * far);
+    camera.lookAt(aim.x, aim.y + Math.tan(view.tilt) * eye.z, aim.z);
+    haze.rotation.y = angle;
+    meteors.update(still ? 0 : t);
     composer.render();
   };
 
@@ -287,10 +352,12 @@ export function openGalaxy() {
     start() {
       size();
       addEventListener('resize', size);
+      addEventListener('deviceorientation', sense);
       renderer.setAnimationLoop(frame);
     },
     stop() {
       removeEventListener('resize', size);
+      removeEventListener('deviceorientation', sense);
       renderer.setAnimationLoop(null);
       scene.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
       normalMap.dispose();
