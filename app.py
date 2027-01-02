@@ -399,6 +399,7 @@ def place():
     if pay == "upi" and not (os.getenv("UPI_ID") and re.fullmatch(r"\d{12}", ref)):
         return fail("Enter the 12-digit UPI reference number.")
     total = sum(price * n for _, n, price in lines)
+    ref = ref if pay == "upi" else ""
     free = bool(d.get("free"))
     eta = now + max(mins, max(m["prep"] for m, _ in items)) * 60
     slot = eta // 300 * 300
@@ -409,7 +410,8 @@ def place():
         used = one("""SELECT COALESCE(SUM(i.qty),0) n FROM orders o JOIN items i ON i.order_id=o.id
                       WHERE o.eta>=? AND o.eta<? AND o.status NOT IN ('Cancelled','Rejected')""",
                    slot, slot + 300)["n"]
-        problem = ("Ordering is paused after 2 missed pickups." if u["noshows"] >= 2 else
+        problem = ("This UPI reference number was already used." if ref and one("SELECT 1 FROM orders WHERE ref=?", ref) else
+                   "Ordering is paused after 2 missed pickups." if u["noshows"] >= 2 else
                    "You already have an active order." if one(
                        "SELECT 1 FROM orders WHERE email=? AND status IN (?,?,?,?)", email, *ACTIVE) else
                    "That time is full. Pick another." if used + count > SLOT_CAP else
@@ -536,7 +538,7 @@ def staff_action():
 # ---------- pages ----------
 @app.get("/")
 def home():
-    return send_from_directory("static", "index.html")
+    return send_from_directory("static/app", "index.html")
 
 
 @app.get("/legal/<any(terms,privacy,refund):page>")
